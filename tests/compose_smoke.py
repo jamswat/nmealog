@@ -1,5 +1,6 @@
 """Run directly from the repository root with Docker Compose and requests."""
 
+import json
 import os
 import re
 import secrets
@@ -9,6 +10,7 @@ import time
 from pathlib import Path
 
 import requests
+from simple_websocket import Client
 
 
 def smoke():
@@ -106,7 +108,7 @@ db.close()
             compose("up", "-d", "--no-build")
             wait_for("/health", lambda data: data["ok"])
             post("/setup", "/setup", username="admin", password=session.auth[1], confirm=session.auth[1])
-            assert 'name="position_interval_s" value="30"' in get("/settings").text
+            assert 'name="position_interval_s" value="30"' in get("/settings?section=recording").text
             post("/devices", "/devices", name="SmokeGPS", host="127.0.0.1", port=4001, enabled="on")
             wait_for("/api/positions", lambda data: data["points"])
             post("/devices", "/devices", name="BackupGPS", host="127.0.0.1", port=14001, enabled="on")
@@ -117,6 +119,7 @@ db.close()
                 api_locations_enabled="on",
                 api_vessel_enabled="on",
                 api_signalk_enabled="on",
+                sk_stream="on",
                 api_sentences_enabled="on",
                 logging_enabled="on",
                 store_sentences="on",
@@ -130,6 +133,19 @@ db.close()
             assert get(path).json()["$source"] == "nmealog.1"
             assert get("/api/v1/vessel").json()["measurements"]["position"]["source"]["deviceId"] == 1
             assert get("/api/v1/sentences?limit=1").json()["items"][0]["raw"]
+            socket = Client.connect(
+                get("/signalk").json()["endpoints"]["v1"]["signalk-ws"] + "?subscribe=none"
+            )
+            try:
+                assert json.loads(socket.receive(timeout=5))["roles"] == ["master", "main"]
+                socket.send(
+                    json.dumps({"context": "vessels.self", "subscribe": [{"path": "navigation.position"}]})
+                )
+                update = json.loads(socket.receive(timeout=5))["updates"][0]
+                assert update["values"][0]["path"] == "navigation.position"
+                assert update["source"]["sentence"]
+            finally:
+                socket.close()
             compose("stop", "simulator")
             wait_for(path, lambda data: data["$source"] == "nmealog.2")
             assert get("/api/v1/vessel").json()["measurements"]["position"]["source"]["deviceId"] == 2

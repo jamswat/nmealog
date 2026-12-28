@@ -1,57 +1,75 @@
-# Settings reference
+# Set up your instruments and logging
 
-All settings are stored in the database (`settings` table) and changed in **Settings** in the web UI. The collector reloads them every few seconds, so changes apply without a restart. Values that are not set keep their default. Changes are recorded in the activity log.
+Each page under **Settings** saves separately. Click **Save settings** before switching pages. The collector picks up changes within a few seconds. You can see what changed in **Maintenance → Activity log**.
 
-First-run setup stores the administrator name and password hash in the database. Setting both `NMEALOG_USER` and `NMEALOG_PASSWORD_HASH` overrides them and disables password changes through the UI. Removing the override restores the database login or first-run setup. Data location, web binding, proxy trust, cookie security and the optional authentication bypass are deployment settings. See [operations.md](operations.md).
+In **General**, give the vessel a name and choose a display timezone such as `Europe/Berlin`. Times are stored in UTC. Vessel identifiers and dimensions are optional. Change your password under **Account** unless [deployment credentials](operations.md#deployment-with-docker) control the login.
 
-| Setting | Key | Default | Allowed | Group | What it does |
-|---|---|---|---|---|---|
-| Enable read-only API | `api_enabled` | off | on / off | API | Master switch for selected feeds without Basic Auth. |
-| Allowed networks | `api_allowed_subnets` | empty | comma-separated IPv4 networks | API | Empty allows all clients. Use network addresses such as `192.168.1.0/24`. IPv6 clients cannot match a configured list. |
-| Feed enabled | `api_<feed>_enabled` | vessel and signalk only | on / off | API access | [Feed list and upgrade notes](api.md#enabling-the-api). Other keys use locations, devices, positions, measurements, sentences, events and metrics. |
-| Feed networks | `api_<feed>_subnets` | empty | comma-separated IPv4 networks | API access | Empty inherits the global list. A configured list further limits access. |
-| Logging enabled | `logging_enabled` | on | on / off | Logging | When off, devices stay connected and live values update, but no sentence or position history is written. |
-| Store every sentence | `store_sentences` | on | on / off | Logging | Keep each received sentence with its parsed fields. Turn off to keep only positions and live values. |
-| Store sentences with bad checksums | `store_invalid` | off | on / off | Logging | Bad checksums usually mean line noise or a wiring fault. |
-| Position sample interval | `position_interval_s` | 30 | 1 to 86400 s | Logging | Seconds between stored positions for each device. |
-| Keep sentences for | `sentence_retention_hours` | 1 | 0 to 876000 hours | Storage | Older sentences are deleted. 0 = keep forever. |
-| Keep positions for | `position_retention_days` | 0 | 0 to 36500 days | Storage | Older positions are deleted. 0 = keep forever. |
-| Maximum database size | `max_db_size_mb` | 1024 | 0 to 100000 MB | Storage | When exceeded, the oldest sentences are deleted first, then measurements, then positions. 0 = no limit. |
-| Automatic pruning and size limit | `auto_maintenance` | on | on / off | Maintenance | Apply the retention and size settings on a schedule. |
-| Maintenance check interval | `maintenance_interval_min` | 5 | 1 to 10080 min | Maintenance | - |
-| Automatic backups | `auto_backup` | on | on / off | Maintenance | Take a consistent database backup on a schedule. |
-| Backup interval | `backup_interval_h` | 24 | 1 to 8760 h | Maintenance | - |
-| Backups to keep | `backup_keep` | 14 | 1 to 1000 | Maintenance | Older backups beyond this count are deleted. |
-| Connect timeout | `connect_timeout_s` | 5 | 1 to 60 s | Connection | - |
-| Reconnect after silence of | `idle_timeout_s` | 60 | 5 to 3600 s | Connection | Reconnect if a device sends nothing for this long. |
-| Show device as silent after | `stale_after_s` | 30 | 1 to 3600 s | Connection | - |
-| Display timezone | `display_tz` | UTC | text | Display | IANA name, for example Europe/London. Data is always stored in UTC. |
-| Advertise positions on the LAN | `relay_enabled` | off | on / off | LAN relay | Serves the chosen device's sentences on a TCP port and advertises them over mDNS as _nmea-0183._tcp. Anyone on the local network can read them, including position. Off by default. |
-| Source device | `relay_device_id` | None | a device, or None | LAN relay | The device whose valid sentences are relayed. Choose none to disable. |
-| TCP port | `relay_port` | 10110 | 1 to 65535 | LAN relay | The port clients connect to. 10110 is the conventional NMEA port. |
-| Advertise over mDNS | `relay_advertise` | on | on / off | LAN relay | Lets Linux (GeoClue, Gnome Maps), Mac and other clients find the relay without typing an address. |
-| Advertised name | `relay_name` | nmealog | text | LAN relay | Shown to clients browsing for NMEA services. |
+## Choose a GPS and compass
 
-Notes:
+First add each TCP feed under **Devices**. A feed can carry several types of readings. If two instruments share a single multiplexed connection, nmealog treats them as one source.
 
-- **Retention** and **size cap** are applied by the automatic maintenance job. The manual buttons on the Maintenance page apply the same rules immediately.
-- **Size cap** deletes the oldest sentences first, then measurements, then positions, until the database file is under the limit. Free pages are then returned to the disk.
-- **LAN relay** settings take effect when the collector notices the change (within a few seconds). Changing the port or advertise option restarts the relay. Changing only the source device does not.
+In **Settings → Instruments**, choose a source for each group. Here Aurora uses the bridge GPS for position, keeps a second GPS in reserve and always takes heading from the gyro.
 
+![Position set to Prefer in order with two GPS receivers, and heading fixed to Gyro compass](images/instruments.png)
 
-## Vessel and instruments
+| Choice | What happens when a reading is missing |
+|---|---|
+| Automatic | nmealog uses the first available source in device ID order. |
+| Prefer in order | It tries the devices you picked in order, then any other eligible device. Use **Move up** to change the order. |
+| Fixed device | The reading disappears until that device supplies it again. |
 
-Set the optional name, MMSI, seven-digit IMO number, VHF callsign, overall length and beam in metres. The database supplies a stable UUID. Devices lists the numeric source IDs.
+**Live** means the device is currently supplying that group. Selection happens per reading. For example, a GPS can supply speed while another supplies position. GNSS diagnostics follow the selected position receiver when possible.
 
-Each source group (`position`, `heading`, `motion`, `depth`, `wind`, `environment`) has a `priority_` and `timeout_` setting. Leave priority blank to use ascending device IDs. Enter `2,1` to prefer device 2, then 1, then other eligible devices. Use `!2` to require device 2 exclusively. Selection takes place per measurement. GPS diagnostics follow the selected receiver when available. Loss of validity, expiry or disconnection triggers fallback. A higher-priority source must recover for 30 seconds before automatic return. Enable **Follow selected GPS** for the raw relay to follow this selection.
+An invalid reading, a disconnect or an expired value can trigger a switch immediately. A preferred source must recover for 30 seconds before nmealog switches back. Check **Events** to see when a source changed.
 
-## History and monitoring
+| Reading group | Default expiry |
+|---|---|
+| Position and GNSS | 60 seconds |
+| Heading, motion, wind, depth, steering and propulsion | 30 seconds |
+| Other environmental readings | 5 minutes |
 
-- `measurement_retention_days` defaults to 30. Zero removes the age limit. Instrument readings use the position sampling interval. Pausing logging leaves live data and operational events enabled.
-- `event_retention_days` defaults to 90 with a 50,000-event maintenance ceiling.
-- `underway_kn` defaults to 1 knot. Time and average speed use the preceding recorded speed for each interval. Distance uses great-circle segments. Gaps over three intervals are excluded. Availability, disconnects and error percentages are sampled estimates. Short outages may only appear in Events.
-- Check **Events** for recent transitions. The checksum warning threshold is at least five invalid sentences and over 5% invalid in a minute. Set `webhook` to an HTTP(S) URL, `severity` to info, warning (default) or error, and optional comma-separated `categories` such as `connection,fix,storage,maintenance,overload`. Blank URL disables delivery. See [operations](operations.md) for deployment details.
+You can set each expiry from 1 to 3,600 seconds. Connection settings work separately. By default, nmealog allows 5 seconds to connect, warns after 30 seconds of silence and reconnects after 60 seconds.
 
-## Map and discovery
+Without JavaScript, edit `priority_<group>` directly. Leave it blank for automatic selection, enter `2,1` for a preference order or `!2` to require device 2.
 
-Use `map_mode` values `osm` (default), `none`, `mbtiles` or `xyz`. Set `tiles` to a complete URL such as `http://tiles.local/{z}/{x}/{y}.png` for XYZ mode. Supply the tile provider's required attribution when deploying third-party tiles. Set `sk_url` to the reachable server origin and enable `sk_advertise` for optional Signal K LAN discovery.
+## Recording
+
+**Logging enabled** controls the recording of sentences, positions and instrument samples. Pause it to keep watching live readings without adding to that history. Events continue. If you only need tracks and instrument samples, leave logging on and clear **Store every sentence**.
+
+| Setting | Default | Range |
+|---|---|---|
+| Store every sentence | On | On or off |
+| Store sentences with bad checksums | Off | On or off |
+| Position and sample interval | 30 seconds | 1–86,400 seconds |
+| Raw sentence history | 1 hour | 0–876,000 hours |
+| Position history | No age limit | 0–36,500 days |
+| Instrument history | 30 days | 0–36,500 days |
+| Event history | 90 days | 1–3,650 days, up to 50,000 events |
+| Database size limit | 1,024 MiB | 0–100,000 MiB |
+
+Zero removes the corresponding age or size limit. Other limits still apply. [Maintenance and backups](operations.md#retention-the-size-cap-and-disk-space) explains what gets deleted first.
+
+**History → Analysis** uses the preceding speed for each interval. The default underway threshold is 1 knot. Gaps longer than three sample intervals are excluded. Short outages may show up only in **Events**.
+
+## Maps
+
+Choose a background under **Settings → Maps**. Tracks work without internet access.
+
+- **OpenStreetMap** is the default. The browser requests tiles from `tile.openstreetmap.org`.
+- **No background** draws the track alone.
+- **Offline MBTiles** reads a local raster file. Put a licensed `map.mbtiles` in `./maps` before starting Compose, or set `NMEALOG_MAP_DIR` to its directory and recreate the web container. A native install looks in `maps/` under the data directory. Use PNG, JPEG or WebP tiles in TMS row order.
+- **Custom tile URL** uses an XYZ template such as `http://tiles.local/{z}/{x}/{y}.png`. Check the provider’s attribution requirements.
+
+## Alerts
+
+**Events** records outages, recovery, source changes and storage problems. To forward alerts, enter a webhook URL under **Settings → Alerts**. Choose a minimum severity (default `warning`) and optionally list categories such as `connection,fix,storage`. Leave categories blank for all. Save, then use **Events → Test webhook**.
+
+Use a trusted HTTPS destination. URLs appear in the database, backups and settings log. Keep credentials out of the URL. Set `NMEALOG_WEBHOOK_TOKEN` in the environment and recreate the services to send a bearer token. Anyone who can change the destination can redirect that token.
+
+Each request contains `vessel`, `id`, `timestamp`, `device`, `category`, `severity` and `message`. Delivery uses a 100-item queue, three attempts and a four-second timeout. Shutdown or sustained failure can lose pending notifications. Check the local event log if delivery fails.
+
+## Share data
+
+- For dashboards and other apps, [choose which API feeds each network can read](api.md#enabling-the-api).
+- For Signal K clients, [configure discovery, streaming or forwarding](api.md#signal-k).
+- For equipment that expects raw NMEA 0183, [set up the LAN relay](lan-relay.md).

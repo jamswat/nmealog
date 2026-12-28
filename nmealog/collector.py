@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import maintenance, monitoring
+from . import maintenance, marine, monitoring
 from . import settings as app_settings
 from .config import Config
 from .db import connect, get_meta, init_db, log_action, set_meta, transaction
@@ -340,6 +340,7 @@ class DeviceWorker(threading.Thread):
     def _read(self, sock: socket.socket) -> str:
         sock.settimeout(RECV_TIMEOUT_S)
         buf = bytearray()
+        first_line = True
         discarding = False
         last_data = time.monotonic()
         while not self._stop_event.is_set():
@@ -364,7 +365,10 @@ class DeviceWorker(threading.Thread):
                     break
                 line = bytes(buf[:nl])
                 del buf[: nl + 1]
-                if discarding:
+                # Joining a continuous stream can start halfway through a sentence.
+                partial = first_line and not line.lstrip().startswith((b"$", b"!"))
+                first_line = False
+                if discarding or partial:
                     discarding = False
                 elif len(line) > MAX_LINE_BYTES:
                     self.bad_delta += 1
@@ -408,6 +412,10 @@ class DeviceWorker(threading.Thread):
 
         self._update_motion(parsed, now)
 
+        # Keep alternating wind references and engine numbers independently.
+        prefix = marine.channel(parsed.sentence, parsed.fields)
+        if parsed.talker:
+            self.pending_latest[(parsed.sentence, prefix + "_talker")] = (parsed.talker, now)
         for field, value in parsed.fields.items():
             if (
                 parsed.sentence == "GSA"
@@ -417,7 +425,7 @@ class DeviceWorker(threading.Thread):
                 continue
             if parsed.sentence == "GSV" and field == "num_sv_in_view":
                 continue
-            self.pending_latest[(parsed.sentence, field)] = (value, now)
+            self.pending_latest[(parsed.sentence, prefix + field)] = (value, now)
         if parsed.sentence == "GSV":
             self._update_satellites_in_view(parsed.talker, parsed.fields.get("num_sv_in_view"), now)
 
@@ -428,7 +436,7 @@ class DeviceWorker(threading.Thread):
         if pos is not None and not self._take_position(parsed.talker, now):
             pos = None
         if (
-            parsed.sentence in ("GGA", "GNS", "RMC", "GLL")
+            parsed.sentence in ("GGA", "GNS", "RMC", "GLL", "RMA")
             and parsed.position is None
             and (parsed.talker == "GN" or now - self._combined_pos_at > COMBINED_SOLUTION_MAX_AGE_S)
         ):
@@ -460,7 +468,7 @@ class DeviceWorker(threading.Thread):
     def _update_motion(self, parsed: Parsed, now: float) -> None:
         """Remember the latest speed and course for position sentences without them."""
         sentence = parsed.sentence
-        if sentence not in ("VTG", "RMC") or not sentence_valid(sentence, parsed.fields):
+        if sentence not in ("VTG", "RMC", "RMA") or not sentence_valid(sentence, parsed.fields):
             return
         if sentence == "VTG":
             speed = as_float(parsed.fields.get("spd_over_grnd_kts"))
@@ -470,7 +478,7 @@ class DeviceWorker(threading.Thread):
             course = as_float(parsed.fields.get("true_track"))
         else:
             speed = as_float(parsed.fields.get("spd_over_grnd"))
-            course = as_float(parsed.fields.get("true_course"))
+            course = as_float(parsed.fields.get("crse_over_grnd" if sentence == "RMA" else "true_course"))
         if speed is None and course is None:
             return
         if speed is not None:

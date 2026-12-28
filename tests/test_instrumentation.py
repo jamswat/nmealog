@@ -286,7 +286,11 @@ def test_mdns_records_and_withdrawal(setup, monkeypatch):
     try:
         tree = signalk.model(db, monitor.s, time.time())[0]
         monitor.advertise(tree)
-        assert {r.type for r in records} == {"_http._tcp.local.", "_signalk-http._tcp.local."}
+        assert {r.type for r in records} == {
+            "_http._tcp.local.",
+            "_signalk-http._tcp.local.",
+            "_signalk-ws._tcp.local.",
+        }
         assert records[0].properties[b"txtvers"] == b"1" and records[0].port == 8090
         monitor.s["api_signalk_enabled"] = False
         monitor.advertise(tree)
@@ -437,3 +441,119 @@ def test_access_aliases(setup):
             assert c.get(path, environ_overrides={"REMOTE_ADDR": "10.1.2.3"}).status_code == 200
         settings.save(db, {f"api_{key}_enabled": False})
         assert c.get(path).status_code == 404
+
+
+def test_snapshot_boundaries_and_retention(setup):
+    cfg, db, client = setup
+    now = int(time.time()) + 0.123456
+    settings.save(
+        db, {"api_enabled": True, "sk_snapshot": True, "vessel_name": "Original", "timeout_heading": 10}
+    )
+    db.execute("INSERT INTO latest VALUES (1,'HDT','heading','45',?)", (now - 1,))
+    db.execute("INSERT INTO fixes VALUES(2,?,52,1,'GGA',1,4,50,12,1,1)", (now - 1,))
+    shared = Shared(settings.load(db))
+    shared.writer = Writer(cfg.db_path, shared)
+    monitor = monitoring.Monitor(db, cfg)
+    try:
+        monitor.tick(shared, now)
+    finally:
+        monitor.close()
+    url = "/signalk/v1/snapshot/vessels/self"
+
+    def read(offset):
+        return client.get(url, query_string={"time": signalk.iso_time(now + offset)})
+
+    assert read(0).status_code == 404
+    settings.save(
+        db,
+        {
+            "api_positions_enabled": True,
+            "api_measurements_enabled": True,
+            "api_positions_subnets": "10.0.0.0/8",
+            "vessel_name": "Changed",
+        },
+    )
+    assert read(0).status_code == 403
+    settings.save(db, {"api_positions_subnets": ""})
+    assert client.get(url).status_code == 400
+    assert read(-1).status_code == 400
+    assert read(31).status_code == 400
+    assert read(0).json["name"] == "Original"
+    assert read(0).json["navigation"]["headingTrue"]["sentence"] == "HDT"
+    assert "headingTrue" not in read(10).json["navigation"]
+    assert "position" in read(10).json["navigation"]
+    assert "_sk" not in client.get("/api/v1/measurements").text
+    maintenance.clear_device(db, 2)
+    assert "position" not in read(0).json["navigation"]
+
+
+def test_delta_policies(setup):
+    from nmealog import stream
+
+    _, db, c = setup
+    now = time.time()
+    settings.save(db, {"api_enabled": True, "sk_role": "aux", "sk_url": "https://boat.local"})
+    assert c.get("/signalk").json["endpoints"]["v1"]["signalk-ws"] == "wss://boat.local/signalk/v1/stream"
+    db.execute("INSERT INTO latest VALUES (1,'HDT','heading','45',?)", (now,))
+    db.execute("INSERT INTO latest VALUES (1,'HDT','_talker','HE',?)", (now,))
+    s = settings.load(db)
+    tree, _, data = signalk.model(db, s, now)
+    assert stream.hello(tree, s, now)["roles"] == ["master", "aux"]
+    sub = stream.Subscriptions(False)
+
+    def send(t):
+        return list(sub.messages(tree, data, t))
+
+    assert send(1) == []
+    sub.change({"subscribe": [{"path": "navigation.*", "policy": "ideal", "period": 500}]}, tree["self"])
+    update = send(2)[0]["updates"][0]
+    assert update["source"]["talker"] == "HE"
+    assert update["meta"][0]["value"]["units"] == "rad"
+    assert not send(2.2)
+    assert "meta" not in send(2.6)[0]["updates"][0]
+    sub.change({"unsubscribe": [{"path": "*"}]}, tree["self"])
+    assert not send(3)
+    sub.change(
+        {"subscribe": [{"path": "navigation.headingTrue", "policy": "fixed", "format": "full"}]}, tree["self"]
+    )
+    assert "vessels" in send(4)[0]
+    assert not send(4.5)
+    assert send(5)
+    instant = stream.Subscriptions()
+    initial = next(instant.messages(tree, data, 0, cached=False))["updates"][0]
+    assert "meta" in initial and "values" not in initial
+    expired, _, empty = signalk.model(db, s, now + 100)
+    stale = next(instant.messages(expired, empty, 1))["updates"][0]
+    assert stale["values"] == [{"path": "navigation.headingTrue", "value": None}]
+    assert not list(instant.messages(expired, empty, 2))
+    assert "vessels" in next(sub.messages(expired, empty, 6))
+    with pytest.raises(ValueError):
+        sub.change({"put": {"path": "navigation.headingTrue", "value": 2}}, tree["self"])
+    settings.save(db, {"sk_stream": False})
+    assert "signalk-ws" not in c.get("/signalk").json["endpoints"]["v1"]
+
+
+def test_forward_to_delta_receiver(setup):
+    import socket
+
+    cfg, db, _ = setup
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(4)
+        settings.save(db, {"sk_forward_host": "127.0.0.1", "sk_forward_port": listener.getsockname()[1]})
+        shared = Shared(settings.load(db))
+        shared.writer = Writer(cfg.db_path, shared)
+        now = time.time()
+        db.execute("INSERT INTO latest VALUES (1,'HDT','heading','45',?)", (now,))
+        monitor = monitoring.Monitor(db, cfg)
+        try:
+            monitor.tick(shared, now)
+            with listener.accept()[0] as peer:
+                peer.settimeout(4)
+                with peer.makefile("rb") as file:
+                    line = file.readline()
+                    assert line.endswith(b"\r\n")
+                    assert json.loads(line)["updates"][0]["source"]["sentence"] == "HDT"
+        finally:
+            monitor.close()

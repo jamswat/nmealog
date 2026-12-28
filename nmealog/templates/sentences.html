@@ -17,13 +17,12 @@
     </select>
   </div>
   <div class="row"><label for="contains">Raw text contains</label><input type="text" id="contains" name="contains" value="{{ args.contains or '' }}"></div>
-  <div class="row"><label for="start">From (local date)</label><input type="date" id="start" name="start" value="{{ args.start or '' }}"></div>
-  <div class="row"><label for="end">To (local date)</label><input type="date" id="end" name="end" value="{{ args.end or '' }}"></div>
+  {% include 'time_filter.html' %}
   <div class="row"><button type="submit">Show</button>
     <a class="button" href="{{ url_for('export') }}?table=sentences&amp;{{ export_query }}">Export CSV</a></div>
 </form>
 
-<p class="muted small">Newest first, up to 300 rows. Times shown in {{ s.display_tz }}.</p>
+<p class="muted small">{{ rows|length }} rows, newest first (limit 300). Times shown in {{ s.display_tz }}.</p>
 <table>
   <thead><tr><th>Time</th><th>Device</th><th>Sentence</th><th>Checksum</th><th>Fields</th></tr></thead>
   <tbody>
@@ -36,6 +35,7 @@
       <td class="small">
         <details><summary class="mono">{{ r.fields|fields|truncate(120) }}</summary>
           <div class="mono">{{ r.raw }}</div>
+          <div>{{ r.fields|fields }}</div>
         </details>
       </td>
     </tr>

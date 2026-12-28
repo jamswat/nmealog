@@ -3,12 +3,13 @@
 <h1>Devices</h1>
 
 <table>
-  <thead><tr><th>Name</th><th>Address</th><th>Enabled</th><th>State</th><th>Last seen</th><th class="num">Sentences</th><th>Last error</th></tr></thead>
+  <thead><tr><th>Name</th><th>Address</th><th>Providing now</th><th>Enabled</th><th>State</th><th>Last seen</th><th class="num">Sentences</th><th>Last error</th></tr></thead>
   <tbody>
   {% for d in devices %}
     <tr>
       <td><a href="{{ url_for('device_edit', device_id=d.id) }}">#{{ d.id }} {{ d.name }}</a></td>
       <td class="mono">{{ d.host }}:{{ d.port }}</td>
+      <td>{{ (providing or {}).get(d.id) or "—" }}</td>
       <td>{{ 'yes' if d.enabled else 'no' }}</td>
       <td>{{ d.state or 'idle' }}</td>
       <td>{{ d.last_seen|ago }}</td>
@@ -16,7 +17,7 @@
       <td class="small">{{ d.last_error or '-' }}</td>
     </tr>
   {% else %}
-    <tr><td colspan="7" class="muted">No devices yet.</td></tr>
+    <tr><td colspan="8" class="muted">No devices yet.</td></tr>
   {% endfor %}
   </tbody>
 </table>

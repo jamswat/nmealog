@@ -288,7 +288,7 @@ def test_relay_settings_save_and_device_dropdown(client, cfg):
     init_db(conn)
     conn.execute("INSERT INTO devices(id, name, host, port, created_at, updated_at) VALUES (7, 'gps', 'h', 1, 0, 0)")
     conn.close()
-    page = client.get("/settings", headers=AUTH).get_data(as_text=True)
+    page = client.get("/settings?section=relay", headers=AUTH).get_data(as_text=True)
     assert 'name="relay_device_id"' in page and '<option value="7">gps</option>' in page
     token = _csrf(client)
     resp = client.post("/settings", headers=AUTH, data={
@@ -443,3 +443,20 @@ def test_feed_settings_form(client):
     assert client.get("/api/v1/vessel").status_code == 404
     assert client.get("/signalk").status_code == 404
     assert client.get("/api/v1/events", environ_overrides={"REMOTE_ADDR": "10.1.1.1"}).status_code == 403
+
+
+def test_independent_settings_and_history_navigation(client, cfg):
+    from nmealog import settings
+    token = _csrf(client)
+    resp = client.post("/settings?section=api",headers=AUTH,data={
+        "csrf":token,"api_enabled":"on","api_signalk_enabled":"on","sk_role":"aux","map_mode":"none"})
+    assert resp.status_code==302
+    resp=client.post("/settings?section=general",headers=AUTH,data={"csrf":token,"vessel_name":"Aurora"})
+    assert resp.status_code==302
+    db=connect(cfg.db_path)
+    values=settings.load(db)
+    db.close()
+    assert values["api_enabled"] and values["api_signalk_enabled"] and values["logging_enabled"]
+    assert values["sk_role"]=="aux" and values["map_mode"]=="osm" and values["vessel_name"]=="Aurora"
+    html=client.get("/track?device=1&start=2026-01-01&from_time=10:00",headers=AUTH).text
+    assert "map?device=1&amp;start=2026-01-01&amp;from_time=10" in html

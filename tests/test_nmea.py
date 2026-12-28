@@ -127,8 +127,8 @@ def test_bad_checksum_is_flagged_and_has_no_position():
 
 
 def test_unknown_and_proprietary_sentences_use_generic_fields():
-    p = parse_line(sentence("GPALR,123519,001,A,A,Alarm text"))
-    assert p.sentence == "ALR" and p.checksum_ok is True
+    p = parse_line(sentence("GPZZZ,123519,001,A,A,Alarm text"))
+    assert p.sentence == "ZZZ" and p.checksum_ok is True
     assert p.fields["field_0"] == "123519"
     q = parse_line(sentence("PMTK001,0,3"))
     assert q.talker == "P" and q.sentence == "MTK001"

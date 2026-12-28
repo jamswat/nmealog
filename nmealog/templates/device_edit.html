@@ -29,6 +29,9 @@
 <p class="muted">No status yet.</p>
 {% endif %}
 
+<details><summary>Last received fields (may be stale)</summary>
+<table><tr><th>Sentence</th><th>Field</th><th>Value</th><th>Received</th></tr>
+{% for r in diagnostics %}<tr><td>{{ r.sentence }}</td><td>{{ r.field }}</td><td>{{ r.value }}</td><td>{{ r.received_at|ts }}</td></tr>{% else %}<tr><td colspan="4">No readings received.</td></tr>{% endfor %}</table></details>
 <h2>Data</h2>
 <table class="stats">
   <tr><td>Sentences stored</td><td>{{ counts.sentences }}</td></tr>
@@ -39,6 +42,7 @@
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <button type="submit">Test connection</button>
   </form>
+  <h2>Remove data or device</h2>
   <form method="post" action="{{ url_for('device_clear', device_id=device.id) }}" onsubmit="return confirm('Delete all stored sentences, positions and live values for this device?');">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <button type="submit" class="danger">Clear data</button>

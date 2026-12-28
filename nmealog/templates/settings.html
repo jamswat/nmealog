@@ -1,16 +1,17 @@
 {% extends "base.html" %}
 {% block content %}
-<h1>Settings</h1>
+<h1>Settings · {{ sections[section][0] }}</h1>
 <p class="muted small">Stored in the database. The collector applies changes within a few seconds.</p>
-<form method="post" action="{{ url_for('settings_save') }}">
+<form method="post" action="{{ url_for('settings_save',section=section) }}">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   {% for group, items in groups.items() %}
-    <h2>{{ group }}</h2>
+    {% if group != sections[section][0] %}<h2>{{ group }}</h2>{% endif %}
     {% if group == 'API access' %}
+    <p id="access-state" role="status">{% if not s.api_enabled %}API off. All feeds are unavailable.{% elif not s.api_allowed_subnets %}Feeds without a network restriction are open to any client.{% endif %}</p>
     <p>Enable each feed you want to share. Leave its networks blank to inherit the global list. A feed with its own list requires a match on both lists.</p>
-    <p class="help">Native paths start with /api/v1/. Device details include network addresses. Raw sentences and events may include sensitive information.</p>
+    <p class="muted small">Native paths start with /api/v1/. Device details include network addresses. Raw sentences and events may include sensitive information.</p>
     <div class="scroll-table">
-    <table>
+    <table class="feed-list">
       <thead><tr><th>Enabled</th><th>Feed and endpoints</th><th>Additional IPv4 restriction</th></tr></thead>
       <tbody>
       {% for pair in items|batch(2) %}
@@ -32,6 +33,13 @@
         {% if setting.kind == 'bool' %}
           <label for="{{ setting.key }}">{{ setting.label }}</label>
           <input type="checkbox" id="{{ setting.key }}" name="{{ setting.key }}"{% if value %} checked{% endif %}>
+        {% elif setting.key in ('sk_role','map_mode','severity') %}
+          <label for="{{ setting.key }}">{{ setting.label }}</label>
+          <select name="{{ setting.key }}" id="{{ setting.key }}">
+          {% for item in {'sk_role':['main','aux'],'map_mode':['osm','xyz','mbtiles','none'],'severity':['info','warning','error']}[setting.key] %}
+            <option value="{{ item }}"{% if item==value %} selected{% endif %}>{{ {'main':'Primary master','aux':'Auxiliary master','osm':'OpenStreetMap','xyz':'Custom tile URL','mbtiles':'Offline MBTiles','none':'No background'}.get(item,item) }}</option>
+          {% endfor %}
+          </select>
         {% elif setting.kind == 'device' %}
           <label for="{{ setting.key }}">{{ setting.label }}</label>
           <select id="{{ setting.key }}" name="{{ setting.key }}">
@@ -52,6 +60,13 @@
     {% endfor %}
     {% endif %}
   {% endfor %}
+  {% if section=='instruments' %}
+    <template id="sources">{% for d in devices %}<option data-groups="{{ providing.get(d.id,[])|join(' ') }}" value="{{ d.id }}">{{ d.name }}{% if not d.enabled %} (disabled){% endif %}</option>{% endfor %}</template>
+    <p>“Live” marks devices currently supplying the measurement group. Preferred devices are tried in order, followed by any other available source. A fixed source has no fallback.</p>
+  {% elif section=='api' %}
+    <p id="ad-state" class="muted"></p><details><summary>Example requests</summary><p><code>{{ url_for('current',_external=True) }}</code></p><p><code>{{ url_for('discovery',_external=True) }}</code></p></details>
+  {% endif %}
   <div class="row" style="margin-top:1em"><button type="submit">Save settings</button></div>
 </form>
 {% endblock %}
+{% block scripts %}<script src="{{ url_for('static',filename='settings.js') }}"></script>{% endblock %}

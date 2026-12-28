@@ -34,7 +34,7 @@ class Setting:
     unit: str = ""
 
 
-GROUPS = ("position", "heading", "motion", "depth", "wind", "environment")
+GROUPS = ("position", "heading", "motion", "depth", "wind", "environment", "steering", "propulsion")
 
 # Key, label, public routes, enabled when the master switch is first turned on.
 API_GROUPS = (
@@ -207,7 +207,7 @@ SETTINGS: tuple[Setting, ...] = (
         "int",
         10110,
         "LAN relay",
-        "The port clients connect to. 10110 is the conventional NMEA port.",
+        "The port clients connect to. IANA registers port 10110 for NMEA 0183.",
         1,
         65535,
     ),
@@ -325,11 +325,53 @@ SETTINGS: tuple[Setting, ...] = (
         )
     ),
     Setting(
+        "sk_role",
+        "Vessel identity role",
+        "text",
+        "main",
+        "Signal K",
+        "Choose auxiliary if another master is primary.",
+    ),
+    Setting(
+        "sk_stream",
+        "Live WebSocket stream",
+        "bool",
+        True,
+        "Signal K",
+        "Uses Signal K access rules. Up to four clients per web worker.",
+    ),
+    Setting(
+        "sk_snapshot",
+        "Record and serve Signal K snapshots",
+        "bool",
+        False,
+        "Signal K",
+        "Requires logging. Uses measurement retention and extra storage. Readers must also have position and measurement history access.",
+    ),
+    Setting(
+        "sk_forward_host",
+        "Forward deltas to host",
+        "text",
+        "",
+        "Signal K",
+        "Optional independent TCP output. Blank disables it. Use a trusted network only, even when the API is off.",
+    ),
+    Setting(
+        "sk_forward_port",
+        "Delta receiver port",
+        "int",
+        8375,
+        "Signal K",
+        "Plain TCP receiver accepting Signal K deltas",
+        1,
+        65535,
+    ),
+    Setting(
         "sk_advertise",
         "Advertise Signal K",
         "bool",
         False,
-        "LAN discovery",
+        "Signal K",
         "Requires API and Signal K access. Advertisements are visible across the LAN regardless of HTTP restrictions.",
     ),
     Setting(
@@ -337,7 +379,7 @@ SETTINGS: tuple[Setting, ...] = (
         "Public Signal K origin",
         "text",
         "",
-        "LAN discovery",
+        "Signal K",
         "Reachable origin such as http://192.168.1.5:8090",
     ),
 )
@@ -365,6 +407,8 @@ def coerce(setting: Setting, raw: Any) -> Any:
         return value
     value = str(raw).strip()
     patterns = {
+        "sk_role": "main|aux",
+        "sk_forward_host": r"[a-zA-Z0-9.-]+",
         "map_mode": "osm|xyz|mbtiles|none",
         "severity": "info|warning|error",
         "vessel_mmsi": "[2-7][0-9]{8}",
@@ -379,7 +423,7 @@ def coerce(setting: Setting, raw: Any) -> Any:
         patterns[setting.key] = r"![1-9][0-9]*|[1-9][0-9]*(?:, *[1-9][0-9]*)*"
     if (
         setting.key in patterns
-        and (value or setting.key in ("map_mode", "severity"))
+        and (value or setting.key in ("map_mode", "severity", "sk_role"))
         and not re.fullmatch(patterns[setting.key], value)
     ):
         raise ValueError(f"Invalid {setting.label}")

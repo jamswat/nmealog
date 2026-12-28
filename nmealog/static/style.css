@@ -77,3 +77,56 @@ details summary { cursor: pointer; padding: 0.2em 0; }
 .graphs {grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr))}
 .graphs canvas {width:100%;margin-top:1rem}
 .scroll-table {overflow:auto}
+
+/* Keep navigation and filters usable on narrow screens. */
+header.top, nav, .range, .choices {display:flex;flex-wrap:wrap;align-items:center;gap:.45rem 1rem}
+nav a {margin:0;padding:.3rem 0}
+nav.sub {border-bottom:1px solid var(--line);padding-bottom:.4rem;margin-bottom:.75rem}
+nav.sub a {color:#185670}
+nav a[aria-current] {text-decoration-thickness:2px;text-underline-offset:4px}
+.range label, td label {min-width:0}
+.choices:not(:empty) {margin:.4em 0 .7em 14.3em}
+[hidden] {display:none!important}
+:focus-visible {outline:2px solid #126088;outline-offset:3px}
+input[type=checkbox] {width:1.15rem;height:1.15rem;vertical-align:middle}
+input[type=time],input[type=date] {font:inherit;padding:.25em}
+input[readonly] {background:#f5f5f5}
+main {overflow-wrap:anywhere}
+.readings>div,.graphs figure {border:1px solid var(--line);background:white;color:var(--fg);border-radius:0;padding:.8em}
+.readings strong {color:inherit;font-size:1.3rem}
+.readings small {color:var(--muted)}
+details {margin:.8em 0}
+details summary {font-weight:600}
+td .field-error {margin:0}
+@media (max-width:760px) {
+  body {font-size:16px}
+  header.top,main {padding:.65rem}
+  header.top {gap:.2em .75em}
+  nav {width:100%;gap:.25rem .85rem}
+  main table {display:block;overflow-x:auto;max-width:100%}
+  .help,.field-error,.choices:not(:empty) {margin:.25rem 0 .8rem}
+  label {min-width:0}
+  .row>label:first-child {display:block;margin-bottom:.2em}
+  .row>input[type=text],.row>select {width:100%}
+  button,.button,select,input:not([type=checkbox]):not([type=hidden]) {min-height:2.4rem}
+  button,.button {margin:.2em 0}
+  .readings {grid-template-columns:repeat(2,minmax(0,1fr));gap:.5em}
+  .readings>div:first-child {grid-column:1/-1}
+  .stats td:first-child {width:auto}
+}
+@media (max-width:760px) {
+  .instrument-list thead, .feed-list thead {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .instrument-list tbody,.feed-list tbody {display:block}
+  .instrument-list tr,.feed-list tr {display:grid;align-items:center;border-top:1px solid var(--line);padding:.55rem 0}
+  .instrument-list tr {grid-template-columns:1fr auto}
+  .feed-list tr {grid-template-columns:auto 1fr}
+  .instrument-list td,.feed-list td {padding:.2em;border:none}
+  .instrument-list td:nth-child(n+3) {grid-column:1/-1;color:var(--muted);font-size:.875rem}
+  .instrument-list td:nth-child(3)::before {content:"Last seen "}
+  .instrument-list td:nth-child(4)::before {content:"Providing now · "}
+  .feed-list td:last-child {grid-column:2}
+  .feed-list input[type=text] {width:100%}
+  .feed-list td:last-child::before {content:"Additional IPv4 restriction";font-size:.8rem}
+  .row:has(>input[type=checkbox]) {display:flex;align-items:center;gap:.45rem}
+  .row>input[type=checkbox] {order:-1;flex-shrink:0}
+}

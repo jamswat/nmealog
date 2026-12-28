@@ -102,3 +102,31 @@ def test_advertising_does_not_break_serving():
     finally:
         relay.stop()
         relay.join(timeout=10)
+
+
+def test_registered_nmea_service(monkeypatch):
+    from unittest.mock import Mock
+
+    import ifaddr
+    import zeroconf
+
+    monkeypatch.setattr(
+        ifaddr, "get_adapters", lambda: [Mock(nice_name="eth0", ips=[Mock(is_IPv4=True, ip="192.0.2.1")])]
+    )
+
+    from nmealog import settings
+
+    publisher = Mock()
+    monkeypatch.setattr(zeroconf, "Zeroconf", lambda: publisher)
+    relay = NmeaRelay(settings.defaults()["relay_port"], True, "nmealog")
+    try:
+        relay._start_advertising()
+        info = publisher.register_service.call_args.args[0]
+        assert info.type == "_nmea-0183._tcp.local."
+        assert info.name.endswith("." + info.type)
+        assert info.port == 10110
+    finally:
+        relay._shutdown()
+    publisher.unregister_service.assert_called_once_with(info)
+    relay.publish("$GPHBT,10,A,1\r\n")
+    assert relay._queue.get_nowait() == b"$GPHBT,10,A,1\r\n"

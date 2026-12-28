@@ -534,6 +534,7 @@ def test_metrics_cache(client, monkeypatch):
 
 
 def test_official_schemas(client, cfg):
+    from contextlib import closing
     from pathlib import Path
 
     from jsonschema import Draft4Validator, FormatChecker
@@ -566,13 +567,36 @@ def test_official_schemas(client, cfg):
     )
     db.execute("INSERT INTO device_status(device_id,state,updated_at) VALUES (2,'connected',0)")
     _add_position(db, 2, lat=21, lon=-153)
-    _add_latest(db, 1, "MWV", "reference", "R")
-    _add_latest(db, 1, "MWV", "wind_angle", "45")
+    now = time.time()
+    for sentence, fields in {
+        "MWV": {"R:reference": "R", "R:wind_angle": "45"},
+        "ZDA": {"utc_datetime": "2026-02-10T12:34:56.000Z"},
+        "RPM": {"source": "E", "engine_no": "1", "speed": "1800", "status": "A"},
+        "RSA": {"rsa_starboard": "10", "rsa_starboard_status": "A"},
+        "VBW": {"lon_water_spd": "1", "trans_water_spd": "2", "data_validity_water_spd": "A"},
+        "VLW": {"trip_distance_reset": "2", "trip_distance_reset_miles": "N"},
+    }.items():
+        for field, value in fields.items():
+            _add_latest(db, 1, sentence, field, value, now)
     db.close()
+    engine = client.get("/api/v1/vessel").json["measurements"]["propulsion.engine1.revolutions"]
+    assert (engine["value"], engine["unit"]) == (1800, "rpm")
+    assert client.get("/signalk/v1/api/vessels/self/propulsion/engine1/revolutions/value").json == 30
     for path, name in [("/signalk", "discovery"), ("/signalk/v1/api/", "signalk")]:
         schema = json.loads((root / (name + ".json")).read_text())
         validator = Draft4Validator(schema, registry=registry, format_checker=FormatChecker())
         validator.validate(client.get(path).get_json())
+    from nmealog import signalk, stream
+
+    with closing(connect(cfg.db_path)) as db:
+        cfg_values = settings.load(db)
+        tree, _, data = signalk.model(db, cfg_values, time.time())
+        for name, message in (
+            ("hello", stream.hello(tree, cfg_values, time.time())),
+            ("delta", next(stream.Subscriptions().messages(tree, data, 0))),
+        ):
+            schema = json.loads((root / (name + ".json")).read_text())
+            Draft4Validator(schema, registry=registry, format_checker=FormatChecker()).validate(message)
     doc = etree.fromstring(client.get("/export.gpx", headers=AUTH).data)
     etree.XMLSchema(etree.parse(str(fixtures / "gpx.xsd"))).assertValid(doc)
     for path in ("/analysis", "/events", "/api/dashboard"):

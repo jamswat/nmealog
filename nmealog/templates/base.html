@@ -13,11 +13,21 @@
   <span class="brand">nmealog</span> <span class="muted small" title="Software version">v{{ app_version }}</span>
   <nav>
     {% for endpoint, label in nav %}
-      <a href="{{ url_for(endpoint) }}"{% if request.endpoint == endpoint %} aria-current="page"{% endif %}>{{ label }}</a>
+      <a href="{{ url_for(endpoint) }}"{% if active == endpoint %} aria-current="page"{% endif %}>{{ label }}</a>
     {% endfor %}
   </nav>
 </header>
 <main>
+{% if active == 'map_page' %}
+<nav class="sub" aria-label="History">
+{% for page,label in history.items() %}<a href="{{ url_for(page,**common) }}"{% if page==request.endpoint %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}
+</nav>
+{% elif active=='settings_page' %}
+<nav class="sub" aria-label="Settings">
+{% for key,info in sections.items() %}<a href="{{ url_for('settings_page',section=key) }}"{% if key==section %} aria-current="page"{% endif %}>{{ info[0] }}</a>{% endfor %}
+<a href="{{ url_for('change_password') }}"{% if request.endpoint=='change_password' %} aria-current="page"{% endif %}>Account</a>
+</nav>
+{% endif %}
   {% with messages = get_flashed_messages(with_categories=true) %}
     {% for category, message in messages %}
       <p class="flash {{ category }}">{{ message }}</p>

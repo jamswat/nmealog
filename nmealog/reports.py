@@ -156,6 +156,7 @@ def register(app, get_db, settings, filters, devices, cfg):
                         key
                         in (
                             "_meta",
+                            "_sk",
                             "connected",
                             "fix",
                             "ok",
@@ -167,7 +168,15 @@ def register(app, get_db, settings, filters, devices, cfg):
                     ):
                         continue
                     label = key.rsplit(".", 1)[-1]
-                    if label.startswith(("heading", "direction", "angle", "magnetic")):
+                    if label == "revolutions":
+                        label = key + " (rpm)"
+                        value *= 60
+                    elif key in ("log", "trip.log"):
+                        label = key + " (nm)"
+                        value /= 1852
+                    elif label.startswith(
+                        ("heading", "direction", "angle", "magnetic", "courseOverGround", "rudderAngle")
+                    ):
                         label += " (°)"
                         value = math.degrees(value)
                     elif label.startswith("speed"):
@@ -180,6 +189,9 @@ def register(app, get_db, settings, filters, devices, cfg):
                     else:
                         label += {
                             "belowTransducer": " (m)",
+                            "belowKeel": " (m)",
+                            "belowSurface": " (m)",
+                            "differentialAge": " (s)",
                             "pressure": " (Pa)",
                             "rateOfTurn": " (rad/s)",
                             "course_true": " (°)",
@@ -196,6 +208,7 @@ def register(app, get_db, settings, filters, devices, cfg):
             results=results,
             series=series,
             title="Analysis",
+            s=s,
             devices=devices(),
             args=request.args,
             export_query=request.query_string.decode(),

@@ -1,76 +1,43 @@
 # nmealog
 
-nmealog records NMEA 0183 instruments connected through TCP, combines them into a single vessel dashboard and keeps a local SQLite history. It can publish live positions and instrument readings through read-only Signal K 1.8.4 REST, GeoJSON, JSON and a LAN relay.
+nmealog records NMEA 0183 data from instruments on your boat. Connect a GPS, gyro compass or other instrument over TCP and see their readings together in a browser. The log stays on your computer in SQLite.
 
-**Upgrading from v1?** Read the [upgrade guide](docs/operations.md#upgrading-from-v1) first. Migration overwrites four storage settings, including custom values. With automatic maintenance enabled, raw sentences older than one hour will be pruned.
+![Aurora’s dashboard showing position, speed, course, heading, depth and wind from five simulated instruments](docs/images/dashboard.png)
 
-<img width="1460" height="658" alt="image" src="https://github.com/user-attachments/assets/c731728a-8cd8-44f8-866e-13f6bba6fabc" />
+*The screenshots use simulated data. On Aurora, the GPS reports a course of 247° while the gyro reports a heading of 249°. The label below each reading tells you which instrument supplied it and how old it is.*
 
-## Features
+## Get started with Docker
 
-- **Dashboard** shows fresh readings, selected sources and fallback status. Use Settings to configure priorities or lock a source.
-- **Analysis** shows historical graphs, distance, speed and instrument availability. Export GPX or CSV and view tracks offline with a local raster map.
-- **Events** records outages, recovery, source changes and storage problems. Optional HTTP webhooks forward selected alerts.
+**Upgrading from v1?** [Back up first](docs/operations.md#upgrading-from-v1). The upgrade resets four storage settings and can remove raw sentences older than an hour.
 
-- **Collection:** one persistent connection per device, with reconnect and backoff. Checksums are checked. Known sentences are parsed in full (GGA, GNS, RMC, GLL, VTG, GSA, GSV, ZDA, HDT, THS, HDG, HDM, ROT, DBT, DPT, MWV, MDA, DTM and more); unknown and proprietary sentences are kept with generic field names.
-- **Storage:** every sentence with its parsed fields, positions from valid fixes at a set interval, and the latest value of every field per device.
-- **Retention and size cap:** keep one hour of raw sentences and 30 days of instrument samples. Positions are recorded every 30 seconds with no age limit. The default 1 GiB cap prioritises position history.
-- **Web UI:** status, track table, [map](docs/operations.md) (OpenStreetMap), sentence browser, device management with a connection test, settings, maintenance.
-- **Maintenance:** prune, size cap, reclaim, checkpoint, optimize, integrity check, vacuum, delete by date, scheduled and manual backups, download, restore, activity log, and a [growth estimate](docs/operations.md#growth-estimate) with days until the size cap.
-- **LAN relay:** optional. Re-serves one device's sentences on TCP port 10110 and advertises them over mDNS as `_nmea-0183._tcp`, so GeoClue, and some and similar clients pick up the position. **Off by default**, because it publishes the position to the whole network. See [docs/lan-relay.md](docs/lan-relay.md).
-- **Runtime settings** are editable in the UI and take effect without a restart. Deployment options and optional login overrides come from the environment. See [docs/settings.md](docs/settings.md).
-<img width="1202" height="918" alt="image" src="https://github.com/user-attachments/assets/38108b63-7a25-4eb3-986c-16d3088e03b7" />
-<img width="1134" height="611" alt="image" src="https://github.com/user-attachments/assets/e67524cb-7bf8-467e-9fd0-fbfe2ed9688a" />
-
-## Documentation
-
-| Document | For |
-|---|---|
-| [docs/operations.md](docs/operations.md) | deploying with Docker, nginx, backups and restore, retention and disk space, troubleshooting |
-| [docs/settings.md](docs/settings.md) | every setting, its default and its limits |
-| [docs/lan-relay.md](docs/lan-relay.md) | the `_nmea-0183._tcp` relay, its security, and how to test it |
-| [docs/api.md](docs/api.md) | Signal K, vessel and device readings, tracks, samples, raw sentences, events and metrics |
-| [docs/architecture.md](docs/architecture.md) | processes, data flow, schema, retention algorithm, security, tests |
-
-## Quick start (Docker)
+From the repository root, run
 
 ```sh
-cd nmealog
-docker compose build
-docker compose up -d
+docker compose up -d --build
 ```
 
-Open `http://127.0.0.1:8090` (or put nginx, or your reverse proxy of choice in front; see [operations](docs/operations.md#nginx)).
+1. Open [nmealog](http://127.0.0.1:8090) on the same computer and create an administrator account.
+2. In **Devices**, give your instrument a name and enter its host and TCP port. Add one device for each TCP feed.
+3. Open **Dashboard**. Check **Last seen** to see whether data is arriving. A GPS can be connected for a while before it gets a fix.
 
-On first load you will be prompted to create an administrator username and password. Once set, you will need to sign in with those credentials on every visit.
+### Try it without instruments
 
-In **Devices**, add the GPS, gyro, etc. Use **Test connection** on each one first to see the raw lines it sends.
+Run `docker compose --profile sim up -d --build` and add a device with host `127.0.0.1` and port `4001`. Give the simulator about 30 seconds to get its first fix.
 
-To try the system without a ship ;) - run `docker compose --profile sim up -d` and add a device with host `127.0.0.1`, port `4001`. The simulator publishes this port on host loopback and starts with about 30 seconds without a GPS fix. The web container has its own loopback, so check collector status for this device.
+Check **Dashboard** for this test. The collector can reach the simulator on the host’s loopback address. **Test connection** runs inside the web container, where the same address points to the web container itself.
 
-## Local development
+## Review a trip
 
-```sh
-python3 -m venv .venv && . .venv/bin/activate
-pip install -r requirements-dev.txt
-pytest
-```
+Open **History → Analysis**, pick a device and choose **Last hour**. Switch to **Map** to see where you went or **Track** to inspect individual fixes. The time range follows you between views. Use **Export GPX** for a chartplotter or **Export CSV** for a spreadsheet.
 
-Layout:
+![An hour of simulated sailing with distance, speed and course graphs for Bridge GPS](docs/images/analysis.png)
 
-```
-nmealog/
-  nmealog/        application code
-    collector.py  device connections, parsing, batched writes, manager
-    relay.py      LAN relay and mDNS advertising
-    nmea.py       checksums, pynmea2 parsing, generic fallback
-    maintenance.py retention, size cap, backups, restore, growth estimate
-    settings.py   setting definitions, validation, storage
-    web.py        Flask app: auth, CSRF, pages, JSON API
-    simulator.py  NMEA TCP simulator for testing
-    templates/ static/
-  tests/          pytest suite and a captured live GPS sample
-  docs/           documentation
-  Dockerfile, docker-compose.yml, requirements*.txt
-```
+By default, nmealog samples positions and instruments every 30 seconds. It keeps raw sentences for an hour and instrument samples for 30 days. Tracks have no age limit, but the 1 GiB database cap can eventually remove the oldest points. [How storage and backups work](docs/operations.md#retention-the-size-cap-and-disk-space).
 
+## Where to go next
+
+- [Choose a backup GPS, set up offline maps or send alerts](docs/settings.md)
+- [Read live data and history with JSON, GeoJSON or Signal K](docs/api.md)
+- [Share raw NMEA sentences on the local network](docs/lan-relay.md)
+- [Run nmealog, upgrade, restore a backup or troubleshoot a connection](docs/operations.md)
+- [Understand the code and run the tests](docs/architecture.md)

@@ -1,45 +1,41 @@
-# LAN relay (`_nmea-0183._tcp`)
+# Share NMEA 0183 on the local network
 
-The relay re-serves the NMEA stream from one chosen device on a TCP port, and advertises it on the local network over mDNS (Bonjour / Avahi) as `_nmea-0183._tcp`. This is the same mechanism used by the static GPS server in Evert Pot's article, [Broadcasting GPS on the local network](https://evertpot.com/broadcasting-gps-on-local-network/). Clients that understand the service, such as GeoClue on Linux (used by Gnome Maps and Firefox), read the position from it without being told an address.
+Use the relay when another program needs the original NMEA sentences from one instrument. For a combined view of several instruments, use [Signal K](api.md#signal-k).
 
-## Security: read this first
+**The relay is off by default.** Anyone who can reach its TCP port can read the stream, including position and speed. The API allowlists do not apply. Use a trusted network.
 
-Anyone on the same network segment can connect to the relay and read the stream, including the ship's position and speed. The relay is **off by default**. Turn it on only on a network you trust, or leave it off.
+## Set it up
 
-## How it works
+1. Check that the source is receiving data under **Devices**.
+2. Open **Settings → LAN relay** and enable **Advertise positions on the LAN**.
+3. Choose one source device, or enable **Follow selected GPS** to switch with the vessel’s active position receiver. In automatic mode the stream goes quiet if no receiver has a usable fix.
+4. Save the settings. Point the client at the collector’s LAN address and TCP port `10110`, or use mDNS discovery if **Advertise over mDNS** is on. The default advertised name is `nmealog`.
 
-- The collector passes every valid sentence from the source device to the relay (the source is chosen in Settings → LAN relay). Bad-checksum sentences are never relayed.
-- The relay runs whether or not logging is paused.
-- Each connected client gets every sentence, one line per sentence, CRLF-terminated, with no client commands. Clients that stop reading are disconnected.
-- Up to 2000 sentences are buffered between the collector and the relay. If the relay falls behind, the excess is dropped and counted (shown on the status page as "dropped").
-- The advertisement lists the host's IPv4 addresses, excluding loopback and Docker or virtual bridges, which other machines cannot reach.
-- If the port is already in use, or mDNS cannot start, the error is shown on the status page and in the collector log. The TCP relay keeps running when only mDNS fails.
+The relay keeps running when logging is paused. It sends valid sentences with CRLF line endings and skips failed checksums. Up to 50 clients can listen. Slow clients may disconnect, and a full 2,000-sentence queue drops excess data.
 
-## Setup
+## Ports and discovery
 
-1. Put the collector on host networking (already the case in `docker-compose.yml`). Containers on the default bridge cannot advertise on the LAN.
-2. Settings → LAN relay: tick **Advertise positions on the LAN**, choose the source device (for example the GPS), leave the port at 10110, and save.
-3. Check the status page's **LAN relay** section: it should say *serving on port 10110* and *advertised*.
+The device port and the relay port serve different purposes. For example, nmealog can read a GPS on TCP port `4001` and share that same stream with clients on TCP port `10110`.
 
-Test from any machine on the LAN:
+[IANA registers `nmea-0183`](https://www.iana.org/assignments/service-names-port-numbers?search=nmea) on port `10110` for both TCP and UDP. nmealog uses TCP. It doesn’t send UDP broadcasts or speak NMEA OneNet. If you change the relay port, the mDNS record advertises the port you chose.
+
+With discovery enabled, nmealog publishes `_nmea-0183._tcp.local.`. As in [Evert Pot’s GeoClue example](https://evertpot.com/broadcasting-gps-on-local-network/), clients discover the service over multicast and then open a TCP connection to receive sentences. You don’t need a separate Avahi service file.
+
+## Check the connection
+
+From another computer on the boat, replace the example address with the collector’s address.
 
 ```sh
-telnet <host-ip> 10110            # raw sentences
-avahi-browse _nmea-0183._tcp -r -t    # Linux; shows the advertised record
-dns-sd -B _nmea-0183._tcp             # macOS
+nc 192.168.10.5 10110
 ```
 
-For GeoClue on Linux, enable network NMEA sources in `/etc/geoclue/geoclue.conf`:
+If sentences arrive but discovery fails, check whether the Wi-Fi network allows multicast. The supplied Compose file already uses host networking for the collector. You can browse the service on Linux with `avahi-browse -rt _nmea-0183._tcp` or on macOS with `dns-sd -B _nmea-0183._tcp`.
+
+If you get no connection, check `docker compose logs collector` for a port conflict. An mDNS error alone leaves the TCP listener running.
+
+For GeoClue on Linux, enable the following in `/etc/geoclue/geoclue.conf` and restart the service with `sudo systemctl restart geoclue`.
 
 ```ini
 [network-nmea]
 enable=true
 ```
-
-then `sudo systemctl restart geoclue` and run `/usr/libexec/geoclue-2.0/demos/where-am-i`.
-
-## Automatic GPS and Signal K
-
-Select **Follow selected GPS** to relay the active receiver's valid sentences. The fixed source remains available when this option is off. During a loss of all eligible sources the automatic relay has no data to send.
-
-Signal K advertisement is separate from the TCP relay. Enable the API, select trusted IPv4 networks, configure the public origin and turn on Signal K advertisement. Compose binds web traffic to loopback by default. Configure a reachable reverse proxy first. For HTTPS configure the proxy to redirect HTTP requests to HTTPS. The collector advertises the reachable address using DNS-SD. Enable this only when nmealog should identify the local vessel as the primary identity provider. Verify with `avahi-browse -rt _signalk-http._tcp` and fetch `/signalk` from a LAN client.

@@ -387,3 +387,26 @@ def test_geoidal_separation_is_passed_through_with_its_sign():
 def test_gga_pps_mode_is_reported_as_gnss_fix():
     nav = build_vessel(1, "gps", [_row(1, "GGA", "gps_qual", "3", NOW)], None, now=NOW)
     assert nav["gnss"]["methodQuality"]["value"] == "GNSS Fix"
+
+
+def test_all_mapped_paths_and_units_match_specification():
+    import json
+    from pathlib import Path
+
+    from nmealog.signalk import _FIELD_MAP, _MWV_REFERENCE_PATHS
+
+    groups = Path(__file__).parent / "fixtures/sk/schemas/groups"
+    models = {k: json.loads((groups / (k + ".json")).read_text()) for k in ("navigation", "environment")}
+    mappings = {v["ctx"]: v["units"] for v in _FIELD_MAP.values()}
+    for angle, speed in _MWV_REFERENCE_PATHS.values():
+        mappings["environment.wind." + angle] = "rad"
+        mappings["environment.wind." + speed] = "m/s"
+    for path, unit in mappings.items():
+        fields = path.split(".")
+        if fields[0] != "environment":
+            fields.insert(0, "navigation")
+        schema = models[fields[0]]
+        for field in fields[1:]:
+            schema = schema["properties"][field]
+        if "units" in schema:
+            assert schema["units"] == unit, path

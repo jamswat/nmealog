@@ -13,7 +13,7 @@ from http.client import HTTPException
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from . import __version__, settings, signalk
+from . import __version__, settings, signalk, stream
 from .db import get_meta, set_meta
 
 log = logging.getLogger(__name__)
@@ -51,6 +51,43 @@ class Monitor:
         self.worker.start()
         self.change("collector", None, "started", "info")
         self.last_sources = {}
+        self.forward = None
+        self.outgoing = queue.Queue(1)
+        self.forward_error = None
+
+    def forward_loop(self):
+        # Conflate updates for slow receivers without blocking the instrument writer.
+        sock = None
+        target = None
+        try:
+            while not self.stop.is_set():
+                try:
+                    dest, tree, data = self.outgoing.get(timeout=1)
+                except queue.Empty:
+                    continue
+                try:
+                    if target != dest or sock is None:
+                        if sock:
+                            sock.close()
+                        sock = None
+                        target = dest
+                        if not dest:
+                            self.forward_error = None
+                            continue
+                        sock = socket.create_connection(dest, timeout=3)
+                        sub = stream.Subscriptions()
+                    for msg in sub.messages(tree, data, time.monotonic()):
+                        sock.sendall(json.dumps(msg).encode() + b"\r\n")
+                    self.forward_error = None
+                except OSError as exc:
+                    if sock:
+                        sock.close()
+                    sock = None
+                    self.forward_error = str(exc)
+                    self.stop.wait(5)
+        finally:
+            if sock:
+                sock.close()
 
     def send(self):
         while True:
@@ -104,7 +141,8 @@ class Monitor:
             if self.s["api_enabled"] and self.s["api_signalk_enabled"] and self.s["sk_advertise"]
             else ""
         )
-        if self.ad_url == url:
+        key = (url, self.s["sk_role"], self.s["sk_stream"], tree["self"])
+        if self.ad_url == key:
             return
         self.withdraw()
         if not url:
@@ -117,7 +155,10 @@ class Monitor:
             if addr.startswith("127."):
                 raise ValueError("Loopback cannot be advertised")
             self.ad = Zeroconf()
-            for service in ("_signalk-http._tcp.local.", "_http._tcp.local."):
+            services = ["_signalk-http._tcp.local.", "_http._tcp.local."]
+            if self.s["sk_stream"]:
+                services.append("_signalk-ws._tcp.local.")
+            for service in services:
                 self.ad.register_service(
                     ServiceInfo(
                         service,
@@ -126,19 +167,19 @@ class Monitor:
                         port=origin.port or (443 if origin.scheme == "https" else 80),
                         properties={
                             "txtvers": "1",
-                            "roles": "master,main",
-                            "self": tree["self"].split(".", 1)[1],
+                            "roles": "master," + self.s["sk_role"],
+                            "self": tree["self"],
                             "swname": "nmealog",
                             "swvers": __version__,
                         },
                     )
                 )
-            self.ad_url = url
+            self.ad_url = key
         except Exception as exc:
             log.exception("Service discovery failed")
             self.withdraw()
             self.change("discovery", None, str(exc))
-            self.ad_url = url
+            self.ad_url = key
 
     def withdraw(self):
         if self.ad:
@@ -151,6 +192,20 @@ class Monitor:
         self.s = s = shared.settings
         tree, state, data = signalk.model(self.db, s, now, commit=True)
         self.advertise(tree)
+        host = s["sk_forward_host"]
+        if host and not self.forward:
+            self.forward = threading.Thread(target=self.forward_loop, daemon=True)
+            self.forward.start()
+        if self.forward:
+            # There is one producer. Replace any unsent sample when a receiver stalls.
+            try:
+                self.outgoing.get_nowait()
+            except queue.Empty:
+                pass
+            self.outgoing.put_nowait(((host, s["sk_forward_port"]) if host else None, tree, data))
+            self.change(
+                "forward", None, self.forward_error or "ok", "warning" if self.forward_error else "info"
+            )
         for path in set(state) | {k[0][7:] for k in self.states if k[0].startswith("source.")}:
             active = state.get(path, {}).get("id")
             if path in self.last_sources and active == self.last_sources[path]:
@@ -205,6 +260,8 @@ class Monitor:
                     for path, node in data.get(did, {}).items()
                     if path in values
                 }
+                if s["sk_snapshot"]:
+                    values["_sk"] = stream.sample(tree, did, s["position_interval_s"])
                 values.update(connected=connected, fix=valid, ok=ok, bad=bad)
                 self.db.execute("INSERT INTO measurements VALUES(?,?,?)", (did, now, json.dumps(values)))
         if sample:
@@ -233,3 +290,5 @@ class Monitor:
         except queue.Full:
             pass
         self.worker.join(1)
+        if self.forward:
+            self.forward.join(1)

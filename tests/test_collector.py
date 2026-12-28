@@ -503,3 +503,15 @@ def test_writer_retries_retained_batch(cfg, monkeypatch):
     db = connect(cfg.db_path)
     assert db.execute("SELECT raw FROM sentences").fetchone()[0] == "retry"
     db.close()
+
+
+def test_join_stream_mid_sentence(tmp_path):
+    from unittest.mock import Mock
+
+    worker = _bare_worker(tmp_path)
+    worker._maybe_flush = Mock()
+    sock = Mock()
+    sock.recv.side_effect = [b"123,N*00\r\n" + sentence("GPHBT,10,A,1").strip().encode() + b"\r\nbad\n", b""]
+    assert worker._read(sock) == "closed by device"
+    assert worker.ok_delta == worker.bad_delta == 1
+    assert worker.pending_latest[("HBT", "sequence")][0] == "1"

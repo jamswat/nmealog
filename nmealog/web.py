@@ -18,7 +18,6 @@ import sqlite3
 import tempfile
 import threading
 import time
-from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
@@ -47,7 +46,7 @@ from flask import (
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import __version__, api, maintenance
+from . import __version__, api, maintenance, stream
 from . import settings as app_settings
 from . import signalk as signalk_module
 from .config import Config, load_config
@@ -61,16 +60,23 @@ HOSTNAME = re.compile(
 )
 NAV = (
     ("status", "Dashboard"),
-    ("analysis", "Analysis"),
+    ("map_page", "History"),
     ("events", "Events"),
-    ("track", "Track"),
-    ("map_page", "Map"),
-    ("sentences", "Sentences"),
     ("devices", "Devices"),
     ("settings_page", "Settings"),
     ("maintenance_page", "Maintenance"),
-    ("change_password", "Password"),
 )
+HISTORY = {"map_page": "Map", "track": "Track", "analysis": "Analysis", "sentences": "Sentences"}
+SECTIONS = {
+    "general": ("General", ("Vessel", "Display")),
+    "recording": ("Recording", ("Logging", "Storage")),
+    "instruments": ("Instruments", ("Sources", "Connection")),
+    "api": ("API access", ("API", "API access", "Signal K")),
+    "relay": ("LAN relay", ("LAN relay",)),
+    "maps": ("Maps", ("Map",)),
+    "alerts": ("Alerts", ("Alerts",)),
+    "maintenance": ("Automatic maintenance", ("Maintenance",)),
+}
 
 
 def _load_secret(cfg: Config) -> str:
@@ -235,7 +241,47 @@ def create_app(cfg: Config | None = None) -> Flask:
     @app.context_processor
     def _inject():
         token = session.setdefault("csrf", secrets.token_urlsafe(32))
-        return {"csrf": token, "nav": NAV, "app_version": __version__}
+        endpoint = request.endpoint
+        active = (
+            "map_page"
+            if endpoint in HISTORY
+            else "settings_page"
+            if endpoint in ("change_password", "settings_save")
+            else "devices"
+            if (endpoint or "").startswith("device")
+            else endpoint
+        )
+        common = {
+            k: request.args[k]
+            for k in ("device", "start", "end", "from_time", "to_time")
+            if request.args.get(k)
+        }
+        shortcuts = {}
+        if endpoint in HISTORY:
+            now = time.time()
+            for title, seconds in [("Today", 0), ("Last hour", 3600), ("Last 24 hours", 86400)]:
+                start = datetime.fromtimestamp(now - seconds, _tz())
+                end = datetime.fromtimestamp(now, _tz()).replace(second=0, microsecond=0) + timedelta(
+                    minutes=1
+                )
+                shortcuts[title] = url_for(
+                    endpoint,
+                    device=common.get("device"),
+                    start=start.date(),
+                    from_time=start.strftime("%H:%M") if seconds else "00:00",
+                    end=end.date(),
+                    to_time=end.strftime("%H:%M"),
+                )
+        return {
+            "csrf": token,
+            "nav": NAV,
+            "app_version": __version__,
+            "active": active,
+            "history": HISTORY,
+            "sections": SECTIONS,
+            "common": common,
+            "shortcuts": shortcuts,
+        }
 
     # --- template helpers -------------------------------------------------
 
@@ -303,7 +349,7 @@ def create_app(cfg: Config | None = None) -> Flask:
             params.append(device_id)
         if args.get("sentence") and table == "sentences":
             clauses.append("sentences.sentence = ?")
-            params.append(args["sentence"].upper()[:5])
+            params.append(args["sentence"].upper())
         lo, hi = _day_bounds(args.get("start", ""), args.get("end", ""))
         try:
             if args.get("from_time") and args.get("start"):
@@ -352,8 +398,7 @@ def create_app(cfg: Config | None = None) -> Flask:
 
     # --- status -----------------------------------------------------------
 
-    @app.get("/")
-    def status():
+    def dashboard_status():
         db = get_db()
         s = settings()
         now = time.time()
@@ -362,22 +407,7 @@ def create_app(cfg: Config | None = None) -> Flask:
             "s.last_error_at, s.sentences_ok, s.sentences_bad, s.bytes_in, s.gps_time, s.clock_offset_s "
             "FROM devices d LEFT JOIN device_status s ON s.device_id = d.id ORDER BY d.name"
         ).fetchall()
-        live: dict[int, dict[str, dict[str, tuple[str, float]]]] = defaultdict(lambda: defaultdict(dict))
-        for r in db.execute("SELECT device_id, sentence, field, value, received_at FROM latest"):
-            live[r[0]][r[1]][r[2]] = (r[3], r[4])
-        devices = []
-        for r in rows:
-            item = dict(r)
-            last_pos = db.execute(
-                "SELECT received_at, latitude, longitude, source FROM fixes "
-                "WHERE device_id = ? ORDER BY received_at DESC LIMIT 1",
-                (r["id"],),
-            ).fetchone()
-            item["position"] = dict(last_pos) if last_pos else None
-            item["fix"] = _fix_label(live[r["id"]])
-            item["live"] = live[r["id"]]
-            devices.append(item)
-
+        devices = [dict(row) for row in rows]
         heartbeat = None
         raw = get_meta(db, "collector_heartbeat")
         if raw:
@@ -421,22 +451,19 @@ def create_app(cfg: Config | None = None) -> Flask:
         disk = shutil.disk_usage(cfg.data_dir)
         if disk.free < 1024**3:
             warnings.append(f"Low disk space: {disk.free / 1024**3:.1f} GB free.")
+        return devices, warnings, heartbeat
+
+    @app.get("/")
+    def status():
+        devices, warnings, heartbeat = dashboard_status()
         return render_template(
-            "status.html", title="Status", devices=devices, warnings=warnings, heartbeat=heartbeat, s=s
+            "status.html",
+            title="Dashboard",
+            devices=devices,
+            warnings=warnings,
+            heartbeat=heartbeat,
+            s=settings(),
         )
-
-    def _fix_label(sentences: dict[str, dict[str, tuple[str, float]]]) -> str:
-        gga = sentences.get("GGA", {})
-        if "gps_qual" in gga:
-            quality = gga["gps_qual"][0]
-            return {"0": "no fix", "1": "GPS", "2": "DGPS"}.get(quality, f"quality {quality}")
-        for name in ("RMC", "GLL"):
-            status_value = sentences.get(name, {}).get("status")
-            if status_value:
-                return "valid" if status_value[0] == "A" else "no fix"
-        return "-"
-
-    # --- track and sentence browsing --------------------------------------
 
     @app.get("/track")
     def track():
@@ -695,15 +722,13 @@ def create_app(cfg: Config | None = None) -> Flask:
     @app.get("/signalk", strict_slashes=False)
     def discovery():
         origin = settings()["sk_url"] or request.url_root.rstrip("/")
+        endpoint = {"version": signalk_module.SIGNALK_VERSION, "signalk-http": origin + "/signalk/v1/api/"}
+        if settings()["sk_stream"]:
+            endpoint["signalk-ws"] = "ws" + origin[4:] + "/signalk/v1/stream"
         return _json_response(
             {
                 "server": {"id": "nmealog", "version": __import__("nmealog").__version__},
-                "endpoints": {
-                    "v1": {
-                        "version": signalk_module.SIGNALK_VERSION,
-                        "signalk-http": origin + "/signalk/v1/api/",
-                    }
-                },
+                "endpoints": {"v1": endpoint},
             }
         )
 
@@ -712,11 +737,34 @@ def create_app(cfg: Config | None = None) -> Flask:
         response.set_etag(hashlib.sha256(response.data).hexdigest())
         return response.make_conditional(request)
 
+    @app.route("/signalk/v1/stream", websocket=True)
+    def stream_socket():
+        return stream.serve(get_db(), settings())
+
+    @app.get("/signalk/v1/snapshot", strict_slashes=False)
+    @app.get("/signalk/v1/snapshot/<path:sk_path>")
+    def snapshot(sk_path=""):
+        s = settings()
+        if not s["sk_snapshot"]:
+            return _json_response({"error": "Snapshots disabled"}, 404)
+        for group in ("measurements", "positions"):
+            code = api.access_status(s, group, _real_ip())
+            if code != 200:
+                return _json_response({"error": "History unavailable"}, code)
+        try:
+            tree = stream.snapshot(get_db(), request.args.get("time", ""))
+        except (ValueError, OverflowError, OSError):
+            return _json_response({"error": "Provide a time with timezone covered by a saved sample"}, 400)
+        return sk_response(tree, sk_path, None)
+
     @app.get("/signalk/v1/api/", strict_slashes=False)
     @app.get("/signalk/v1/api/<path:sk_path>")
     def signalk_api(sk_path=""):
         db = get_db()
         tree, _state, _data = signalk_module.model(db, settings(), time.time())
+        return sk_response(tree, sk_path, _live_epoch(db))
+
+    def sk_response(tree, sk_path, modified):
         parts = sk_path.strip("/").split("/") if sk_path else []
         if parts[:2] == ["vessels", "self"]:
             parts[1] = tree["self"].split(".", 1)[1]
@@ -725,7 +773,7 @@ def create_app(cfg: Config | None = None) -> Flask:
             if not isinstance(node, dict) or part not in node:
                 return _json_response({"error": "Path not found"}, 404)
             node = node[part]
-        return live_response(node, _live_epoch(db))
+        return live_response(node, modified)
 
     def _live_epoch(db):
         now = time.time()
@@ -741,13 +789,40 @@ def create_app(cfg: Config | None = None) -> Flask:
     @app.get("/api/dashboard")
     def dashboard():
         db = get_db()
-        tree, _state, _data = signalk_module.model(db, settings(), time.time())
+        db.execute("BEGIN")
+        now = time.time()
+        tree, state, data = signalk_module.model(db, settings(), now)
+        _, warnings, heartbeat = dashboard_status()
+        inventory = api.devices(db)
+        devices = []
+        for did, d in inventory.items():
+            devices.append(
+                {
+                    "id": did,
+                    "name": d["name"],
+                    "url": url_for("device_edit", device_id=did),
+                    "state": d["state"] if d["enabled"] else "disabled",
+                    "seen": d["lastSeen"],
+                    "providing": sorted({signalk_module.group(k) for k in data.get(did, {})}),
+                }
+            )
         return {
-            "fallback": [key.split(".")[-1] for key, v in _state.items() if v["fallback"] and v["id"]],
+            "devices": devices,
+            "now": now,
+            "logging": settings()["logging_enabled"],
+            "tz": settings()["display_tz"],
+            "fallback": sorted(
+                {
+                    signalk_module.group(key) + " via " + inventory[v["id"]]["name"]
+                    for key, v in state.items()
+                    if v["fallback"] and v["id"]
+                }
+            ),
             "vessel": next(iter(tree["vessels"].values())),
             "sources": tree["sources"]["nmealog"],
             "events": [dict(r) for r in db.execute("SELECT * FROM events ORDER BY id DESC LIMIT 5")],
-            "heartbeat": json.loads(get_meta(db, "collector_heartbeat", "null")),
+            "heartbeat": heartbeat,
+            "warnings": warnings,
             "backup": float(get_meta(db, "last_backup_at", "0")),
             "free": shutil.disk_usage(cfg.data_dir).free,
         }
@@ -761,7 +836,10 @@ def create_app(cfg: Config | None = None) -> Flask:
             (q, q, q, q),
         )
         return render_template(
-            "events.html", title="Events", rows=rows, delivery=get_meta(db, "delivery", "No deliveries")
+            "events.html",
+            title="Events",
+            rows=rows.fetchall(),
+            delivery=get_meta(db, "delivery", "No deliveries"),
         )
 
     @app.post("/events/test")
@@ -970,8 +1048,13 @@ def create_app(cfg: Config | None = None) -> Flask:
 
     @app.get("/devices")
     def devices():
+        live = signalk_module.instruments(get_db(), settings(), time.time())
         return render_template(
             "devices.html",
+            providing={
+                did: ", ".join(sorted({signalk_module.group(k) for k in nodes}))
+                for did, nodes in live.items()
+            },
             title="Devices",
             devices=_device_rows(),
             device=None,
@@ -1046,6 +1129,10 @@ def create_app(cfg: Config | None = None) -> Flask:
         status_row = db.execute("SELECT * FROM device_status WHERE device_id = ?", (device_id,)).fetchone()
         return render_template(
             "device_edit.html",
+            diagnostics=db.execute(
+                "SELECT * FROM latest WHERE device_id=? AND field!='_talker' AND field NOT GLOB '*:_talker' ORDER BY sentence,field",
+                (device_id,),
+            ).fetchall(),
             title=device["name"],
             device=device,
             counts=counts,
@@ -1165,50 +1252,68 @@ def create_app(cfg: Config | None = None) -> Flask:
 
     # --- settings ---------------------------------------------------------
 
-    @app.get("/settings")
-    def settings_page():
+    def _section():
+        key = request.args.get("section", "general")
+        if key not in SECTIONS:
+            abort(404)
+        return key
+
+    def _settings_page(section, values, errors):
+        groups = {name: [] for name in SECTIONS[section][1]}
+        for field in app_settings.SETTINGS:
+            if field.group in groups:
+                groups[field.group].append((field, values[field.key]))
+        providing = {}
+        if section == "instruments":
+            readings = signalk_module.instruments(get_db(), settings(), time.time())
+            providing = {
+                did: sorted({signalk_module.group(k) for k in nodes}) for did, nodes in readings.items()
+            }
         return render_template(
             "settings.html",
+            providing=providing,
             title="Settings",
-            groups=_groups(settings()),
-            errors={},
-            s=settings(),
+            section=section,
+            groups=groups,
+            errors=errors,
+            s=values,
             devices=_devices(),
         )
 
-    def _groups(values: dict[str, Any]):
-        groups: dict[str, list] = {}
-        for setting in app_settings.SETTINGS:
-            groups.setdefault(setting.group, []).append((setting, values[setting.key]))
-        return groups
+    @app.get("/settings")
+    def settings_page():
+        return _settings_page(_section(), settings(), {})
 
     @app.post("/settings")
     def settings_save():
-        form = request.form.to_dict()
+        section = _section()
+        fields = app_settings.SETTINGS
+        if "section" in request.args:
+            selected = SECTIONS[section][1]
+        else:
+            # Unsectioned forms only affect groups represented in the submission.
+            selected = {f.group for f in fields if f.key in request.form}
         raw = {}
-        for setting in app_settings.SETTINGS:
-            if setting.kind == "bool":
-                raw[setting.key] = "on" if setting.key in request.form else "off"
-            elif setting.key in form:
-                raw[setting.key] = form[setting.key]
+        for field in fields:
+            if field.group not in selected:
+                continue
+            if field.kind == "bool":
+                raw[field.key] = field.key in request.form
+            elif field.key in request.form:
+                raw[field.key] = request.form[field.key]
         try:
             changed = app_settings.save(get_db(), raw, actor="web")
         except ValidationError as exc:
-            flash("Some settings were not saved.", "error")
-            current = {**settings(), **raw}
-            for setting in app_settings.SETTINGS:
-                if setting.kind == "bool":
-                    current[setting.key] = raw[setting.key] == "on"
-            return render_template(
-                "settings.html",
-                title="Settings",
-                groups=_groups(current),
-                errors=exc.errors,
-                s=settings(),
-                devices=_devices(),
-            ), 400
+            flash("Check the highlighted settings. Nothing was saved.", "error")
+            if "section" not in request.args:
+                section = next(
+                    k
+                    for k, (_, groups) in SECTIONS.items()
+                    if app_settings.BY_KEY[next(iter(exc.errors))].group in groups
+                )
+            return _settings_page(section, {**settings(), **raw}, exc.errors), 400
         flash("Settings saved." if changed else "No changes.", "ok")
-        return redirect(url_for("settings_page"))
+        return redirect(url_for("settings_page", section=section))
 
     # --- maintenance ------------------------------------------------------
 

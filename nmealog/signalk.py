@@ -17,6 +17,7 @@ import time
 from datetime import UTC, datetime
 from typing import Any
 
+from . import marine
 from .db import get_meta, set_meta
 from .nmea import as_float, sentence_valid
 
@@ -395,110 +396,10 @@ def _set_path(root: dict[str, Any], dotted: str, value: Any) -> None:
     target[parts[-1]] = value
 
 
-def _sensor_node(
-    ctx: str,
-    value: Any,
-    received_at: float,
-    source_label: str,
-    pgn: int,
-    description: str,
-    units: str,
-    valid: bool,
-) -> dict[str, Any]:
-    return {
-        "value": value,
-        "$source": source_label,
-        "timestamp": iso_time(received_at),
-        "received_at": received_at,
-        "sentence": "MWV",
-        "valid": valid,
-        "pgn": pgn,
-        "description": description,
-        "units": units,
-        "meta": {"timeout": _timeout_for(ctx)},
-    }
+_MWV_REFERENCE_PATHS = marine.WIND_PATHS
+VESSEL_GROUPS = ("navigation", "environment", "steering", "propulsion")
 
 
-# MWV carries its reference and speed units in separate fields, so it cannot be
-# represented by the one-field _FIELD_MAP table.
-_MWV_REFERENCE_PATHS = {
-    "R": ("angleApparent", "speedApparent"),
-    "T": ("angleTrueWater", "speedTrue"),
-}
-_WIND_SPEED_TO_MS = {"N": (1852 / 3600), "M": 1.0, "K": 1000.0 / 3600.0, "S": 0.44704}
-
-
-def _bow_angle_radians(degrees: float) -> float:
-    """Wind angles relative to the bow are signed: negative to port, positive to starboard."""
-    return math.radians((degrees + 180.0) % 360.0 - 180.0)
-
-
-def _apply_mwv(
-    navigation: dict[str, Any],
-    latest: list[dict[str, Any]],
-    device_id: int,
-    source_label: str,
-    now: float,
-    expiry,
-    diagnostics=False,
-) -> None:
-    """Add apparent/true wind from an MWV sentence, honouring its reference and units."""
-    rows = {row["field"]: row for row in latest if row["device_id"] == device_id and row["sentence"] == "MWV"}
-    if not rows:
-        return
-    status = rows.get("status")
-    valid = status is None or str(status["value"]).strip().upper() == "A"
-    if not valid and not diagnostics:
-        return
-    reference = rows.get("reference")
-    paths = _MWV_REFERENCE_PATHS.get(str(reference["value"]).strip().upper()) if reference else None
-    if paths is None:
-        return
-    angle_path, speed_path = paths
-
-    angle = rows.get("wind_angle")
-    if angle is not None and now - angle["received_at"] <= expiry(f"environment.wind.{angle_path}"):
-        value = as_float(angle["value"])
-        if value is not None:
-            _set_path(
-                navigation,
-                f"environment.wind.{angle_path}",
-                _sensor_node(
-                    f"environment.wind.{angle_path}",
-                    _bow_angle_radians(value),
-                    angle["received_at"],
-                    source_label,
-                    130306,
-                    "Wind Angle",
-                    "rad",
-                    valid,
-                ),
-            )
-
-    speed = rows.get("wind_speed")
-    units = rows.get("wind_speed_units")
-    if speed is not None and units is not None:
-        factor = _WIND_SPEED_TO_MS.get(str(units["value"]).strip().upper())
-        value = as_float(speed["value"])
-        ctx = f"environment.wind.{speed_path}"
-        if factor is not None and value is not None and now - speed["received_at"] <= expiry(ctx):
-            _set_path(
-                navigation,
-                ctx,
-                _sensor_node(
-                    ctx,
-                    value * factor,
-                    speed["received_at"],
-                    source_label,
-                    130306,
-                    "Wind Speed",
-                    "m/s",
-                    valid,
-                ),
-            )
-
-
-# ---------------------------------------------------------------------------
 # fetch helpers
 # ---------------------------------------------------------------------------
 
@@ -548,7 +449,7 @@ def _leaf(
         "value": value,
         "$source": source_label,
         "timestamp": iso_time(received_at),
-        "pgn": mapping["pgn"],
+        "pgn": mapping.get("pgn"),
         "description": mapping["description"],
         "units": mapping["units"],
         "meta": {"timeout": _timeout_for(ctx)},
@@ -652,6 +553,8 @@ def build_vessel(
         mapping = _FIELD_MAP.get((row["sentence"], row["field"]))
         if mapping is None:
             continue
+        if row["sentence"] == "DBT" and by_sentence["DBT"].get("unit_meters", "M") != "M":
+            continue
         valid = row["sentence"] in valid_sentences or bool(mapping.get("keep_invalid"))
         if not diagnostics and not valid:
             continue
@@ -669,6 +572,32 @@ def build_vessel(
                 dict(mapping, sentence=row["sentence"], valid=valid),
             )
         )
+    # A speed, its unit and its validity flag must refer to the same packet.
+    packets = {}
+    for row in device_rows:
+        channel, _, field = row["field"].rpartition(":")
+        key = (row["sentence"], channel)
+        stamp = row["received_at"]
+        if key not in packets or packets[key][0] < stamp:
+            packets[key] = (stamp, {})
+        if packets[key][0] == stamp:
+            packets[key][1][field] = row["value"]
+    for (sentence, _), (stamp, fields) in packets.items():
+        valid = sentence_valid(sentence, fields)
+        if not valid and not diagnostics:
+            continue
+        for path, value, units, description in marine.readings(sentence, fields):
+            if value is None or (isinstance(value, float) and not math.isfinite(value)):
+                continue
+            candidates.append(
+                (
+                    path,
+                    value,
+                    stamp,
+                    {"description": description, "units": units, "sentence": sentence, "valid": valid},
+                )
+            )
+
     if "HDG" in valid_sentences:
         hdg = {row["field"]: row for row in device_rows if row["sentence"] == "HDG"}
         candidates.extend(_derived_headings(hdg))
@@ -689,17 +618,17 @@ def build_vessel(
             received_at=received_at, sentence=mapping.get("sentence", "HDG"), valid=mapping.get("valid", True)
         )
 
-    _apply_mwv(navigation, latest, device_id, source_label, now, expiry, diagnostics)
-
     return navigation
 
 
 def group(path):
+    if path.startswith(("steering.", "propulsion.")):
+        return path.split(".")[0]
     if path.startswith("environment."):
         return path.split(".")[1] if path.split(".")[1] in ("wind", "depth") else "environment"
     if path.startswith(("heading", "magnetic", "rateOfTurn")):
         return "heading"
-    if path.startswith(("speed", "course")):
+    if path.startswith(("speed", "course", "log", "trip.")):
         return "motion"
     return "position"
 
@@ -717,7 +646,11 @@ def leaves(tree, prefix=""):
 def instruments(db, s, now, *, include_stale=False):
     """Use one freshness decision for REST, the dashboard and the sampler."""
     grouped = {}
+    talkers = {}
     for row in fetch_latest(db):
+        if row["field"].rpartition(":")[2] == "_talker":
+            talkers[row["device_id"], row["sentence"], row["received_at"]] = row["value"]
+            continue
         grouped.setdefault(row["device_id"], []).append(row)
     result = {}
     for d in db.execute(
@@ -772,6 +705,7 @@ def instruments(db, s, now, *, include_stale=False):
             node["reason"] = reason
             if include_stale or fresh:
                 node.update(fresh=fresh, expires_at=expires)
+                node["talker"] = talkers.get((did, node["sentence"], node["received_at"]))
                 result[did][path] = node
     return result
 
@@ -835,6 +769,7 @@ def model(db, s, now, *, commit=False):
             vessel.setdefault("design", {})[key] = {
                 "timestamp": iso_time(stamp),
                 "$source": "nmealog.config",
+                "meta": {"description": "Vessel " + key, "units": "m"},
                 "value": {"overall": v} if key == "length" else v,
             }
     data = instruments(db, s, now)
@@ -845,16 +780,18 @@ def model(db, s, now, *, commit=False):
         if selected is None:
             continue
         node = options[selected]
-        meta = {"description": node["description"]}
+        meta = {"description": node["description"], "timeout": s["timeout_" + group(path)]}
         if node.get("units"):
             meta["units"] = node["units"]
         out = {k: node[k] for k in ("value", "timestamp", "$source")}
         out["meta"] = meta
+        if node.get("sentence"):
+            out["sentence"] = node["sentence"]
         if len(options) > 1:
             out["values"] = {
                 n["$source"]: {"value": n["value"], "timestamp": n["timestamp"]} for n in options.values()
             }
-        _set_path(vessel, path if path.startswith("environment.") else "navigation." + path, out)
+        _set_path(vessel, path if path.split(".")[0] in VESSEL_GROUPS else "navigation." + path, out)
     sources = {
         str(r[0]): {"label": r[1], "type": "NMEA0183"}
         for r in db.execute("SELECT id,name FROM devices WHERE enabled")

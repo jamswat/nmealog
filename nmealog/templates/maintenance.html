@@ -3,6 +3,7 @@
 <h1>Maintenance</h1>
 
 <h2>Database</h2>
+<p>Last backup {{ backups[0].modified|ts if backups else "—" }} · <a href="#backups">Manage backups</a></p>
 <p>Age limits apply to the live database. Full backups can retain older sentences. Backup and recovery copies use {{ stats.backup_bytes|size }}.</p>
 {% if growth.position_days %}<p>At the observed rate, the size limit fits up to {{ growth.position_days|round(1) }} days of positions alone.</p>{% endif %}
 <table class="stats">
@@ -17,7 +18,7 @@
   <tr><td>Live values / devices</td><td>{{ stats.counts.latest }} / {{ stats.counts.devices }}</td></tr>
 </table>
 
-<h2>Performance</h2>
+<details><summary>Performance and growth estimates</summary>
 {% if perf is none %}
 <p class="muted">No collector heartbeat yet. These numbers are reported by the collector every few seconds while it runs.</p>
 {% else %}
@@ -73,11 +74,12 @@
   Steady-state size is the daily growth multiplied by the retention period. Estimates become more accurate as data accumulates.</p>
 {% endif %}
 
-<h2>Actions</h2>
+</details><h2>Routine maintenance</h2>
 <div class="actions">
   <form method="post" action="{{ url_for('maintenance_action', action='prune') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Prune by age now</button></form>
   <form method="post" action="{{ url_for('maintenance_action', action='enforce-size') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Enforce size limit now</button></form>
   <form method="post" action="{{ url_for('maintenance_action', action='reclaim') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Reclaim free space</button></form>
+  </div><details><summary>Advanced database tools</summary><div class="actions">
   <form method="post" action="{{ url_for('maintenance_action', action='checkpoint') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Checkpoint WAL</button></form>
   <form method="post" action="{{ url_for('maintenance_action', action='optimize') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Optimize</button></form>
   <form method="post" action="{{ url_for('maintenance_action', action='integrity') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Integrity check</button></form>
@@ -85,7 +87,7 @@
 </div>
 <p class="muted small">Pruning and the size limit run automatically per <a href="{{ url_for('settings_page') }}">Settings</a>. Reclaim returns freed pages to the disk without locking the database.</p>
 
-<h2>Delete data before a date</h2>
+</details><details><summary>Delete data before a date</summary>
 <form method="post" action="{{ url_for('maintenance_delete_data') }}">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <div class="row"><label for="table">Table</label>
@@ -98,7 +100,7 @@
   <div class="row"><button type="submit" class="danger">Delete</button></div>
 </form>
 
-<h2>Backups</h2>
+</details><h2 id="backups">Backups</h2>
 <form method="post" action="{{ url_for('maintenance_action', action='backup') }}" class="row"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Create backup now</button>
   <span class="muted small">Automatic backups: {% if s.auto_backup %}every {{ s.backup_interval_h }} h, keeping {{ s.backup_keep }}{% else %}off{% endif %}</span></form>
 {% if backups %}

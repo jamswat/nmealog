@@ -71,6 +71,8 @@ def native_value(value, unit):
         return value * 3600 / 1852, "kn"
     if unit == "K":
         return value - 273.15, "degC"
+    if unit == "Hz":
+        return value * 60, "rpm"
     if unit == "Pa":
         return value / 100, "hPa"
     if unit == "ratio":
@@ -154,6 +156,7 @@ def history_item(table, r):
         item.update(category=r["category"], severity=r["severity"], message=r["detail"])
     else:
         payload = json.loads(r["payload"])
+        payload.pop("_sk", None)
         metadata = payload.pop("_meta", {})
         item["status"] = {k: payload.pop(k, None) for k in ("ok", "bad", "connected", "fix")}
         device = {"id": r["device_id"], "name": r["device_name"]}

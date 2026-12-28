@@ -1,0 +1,8 @@
+<div class="range">
+<label>From <input aria-label="Start date" type="date" name="start" value="{{ args.start or '' }}"></label>
+<input aria-label="Start time" type="time" name="from_time" value="{{ args.from_time or '' }}">
+<label>To <input aria-label="End date" type="date" name="end" value="{{ args.end or '' }}"></label>
+<input aria-label="End time" type="time" name="to_time" value="{{ args.to_time or '' }}">
+</div>
+<p class="muted small">{{ s.display_tz }} · Leave the time blank for the whole day. An end time excludes that minute.</p>
+<nav class="sub" aria-label="Time ranges">{% for name,link in shortcuts.items() %}<a href="{{ link }}">{{ name }}</a>{% endfor %}<a href="{{ url_for(request.endpoint) }}">Reset</a></nav>
