@@ -358,3 +358,88 @@ def test_device_test_page_renders_for_a_device(client, cfg, monkeypatch):
 
 def _refuse(*args, **kwargs):
     raise ConnectionRefusedError("refused in test")
+
+
+def test_restore_oldest_at_capacity(client, cfg):
+    from nmealog import settings
+
+    token = _csrf(client)
+    db = connect(cfg.db_path)
+    settings.save(db, {"backup_keep": 2})
+    oldest = maintenance.create_backup(db, cfg.backup_dir, 2)
+    settings.save(db, {"backup_keep": 3})
+    maintenance.create_backup(db, cfg.backup_dir, 2)
+    settings.save(db, {"backup_keep": 2, "logging_enabled": False})
+    response = client.post(f"/maintenance/backups/{oldest.name}/restore", headers=AUTH,
+                           data={"csrf": token, "confirm": "RESTORE"})
+    assert response.status_code == 302
+    assert settings.load(db)["logging_enabled"]
+    assert settings.load(db)["backup_keep"] == 2
+    copies = maintenance.list_backups(cfg.backup_dir)
+    assert len(copies) == 2
+    safety = connect(cfg.backup_dir / copies[0]["name"])
+    assert not settings.load(safety)["logging_enabled"]
+    safety.close()
+    db.close()
+
+
+def test_restore_safety_failure(client, cfg, monkeypatch):
+    token = _csrf(client)
+    db = connect(cfg.db_path)
+    source = maintenance.create_backup(db, cfg.backup_dir, 1)
+    db.execute("INSERT INTO devices(name,host,port,created_at,updated_at) VALUES ('live','h',1,0,0)")
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(maintenance, "create_backup", fail)
+    response = client.post(f"/maintenance/backups/{source.name}/restore", headers=AUTH,
+                           data={"csrf": token, "confirm": "RESTORE"}, follow_redirects=True)
+    assert b"Restore refused" in response.data
+    assert db.execute("SELECT name FROM devices").fetchone()[0] == "live"
+    db.close()
+
+
+def test_environment_password(client, cfg):
+    page = client.get("/password", headers=AUTH)
+    assert b"NMEALOG_PASSWORD_HASH" in page.data and b"current_password" not in page.data
+    assert client.post("/password", headers=AUTH, data={"csrf": _csrf(client),
+                       "current_password": PASSWORD, "new_password": "different",
+                       "confirm": "different"}).status_code == 403
+    db = connect(cfg.db_path)
+    assert not db.execute("SELECT 1 FROM meta WHERE key='auth_password_hash'").fetchone()
+    db.close()
+    assert client.get("/", headers=AUTH).status_code == 200
+
+
+def test_database_password_change(tmp_path):
+    client = create_app(Config(tmp_path)).test_client()
+    client.post("/setup", data={"username": "admin", "password": PASSWORD,
+                                "confirm": PASSWORD, "csrf": _csrf_for(client, "/setup")})
+    assert b"database stores" in client.get("/password", headers=AUTH).data
+    response = client.post("/password", headers=AUTH, data={
+        "csrf": _csrf(client), "current_password": PASSWORD,
+        "new_password": "different", "confirm": "different",
+    })
+    assert response.status_code == 302
+    assert client.get("/", headers=AUTH).status_code == 401
+    assert client.get("/", auth=("admin", "different")).status_code == 200
+
+
+def test_feed_settings_form(client):
+    form = {
+        "csrf": _csrf(client, "/settings"),
+        "api_enabled": "on",
+        "api_events_enabled": "on",
+        "api_events_subnets": "127.0.0.1/8",
+    }
+    invalid = client.post("/settings", headers=AUTH, data=form)
+    assert invalid.status_code == 400
+    assert b'name="api_events_enabled" checked' in invalid.data
+    assert client.get("/api/v1/events").status_code == 404
+    form["api_events_subnets"] = "127.0.0.1/32"
+    assert client.post("/settings", headers=AUTH, data=form).status_code == 302
+    assert client.get("/api/v1/events").status_code == 200
+    assert client.get("/api/v1/vessel").status_code == 404
+    assert client.get("/signalk").status_code == 404
+    assert client.get("/api/v1/events", environ_overrides={"REMOTE_ADDR": "10.1.1.1"}).status_code == 403

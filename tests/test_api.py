@@ -1,4 +1,5 @@
 """Tests for the Signal K, GeoJSON and Current-state API endpoints."""
+
 from __future__ import annotations
 
 import json
@@ -8,6 +9,7 @@ from email.utils import formatdate, parsedate_to_datetime
 import pytest
 from werkzeug.security import generate_password_hash
 
+from nmealog import settings
 from nmealog.config import Config
 from nmealog.db import connect
 from nmealog.signalk import SIGNALK_VERSION
@@ -18,13 +20,9 @@ AUTH = {"Authorization": "Basic " + __import__("base64").b64encode(f"admin:{PASS
 
 
 def _enable_api(conn):
-    """Insert settings rows that enable the API."""
-    now = time.time()
-    for key, value in (("api_enabled", True), ("api_allowed_subnets", "")):
-        conn.execute(
-            "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES (?, ?, ?)",
-            (key, json.dumps(value), now),
-        )
+    settings.save(
+        conn, {"api_enabled": True, **{f"api_{group}_enabled": True for group, *_ in settings.API_GROUPS}}
+    )
 
 
 def _add_device(conn, name: str = "gps", host: str = "10.0.0.1", port: int = 4001):
@@ -40,9 +38,18 @@ def _add_device(conn, name: str = "gps", host: str = "10.0.0.1", port: int = 400
     )
 
 
-def _add_position(conn, device_id: int = 1, lat: float = 50.775, lon: float = -1.295,
-                  source: str = "GGA", ts: float | None = None):
+def _add_position(
+    conn,
+    device_id: int = 1,
+    lat: float = 50.775,
+    lon: float = -1.295,
+    source: str = "GGA",
+    ts: float | None = None,
+):
     ts = ts or time.time()
+    conn.execute(
+        "INSERT OR REPLACE INTO fixes VALUES(?,?,?,?,?,1,8.5,90,8,0.9,1)", (device_id, ts, lat, lon, source)
+    )
     conn.execute(
         "INSERT INTO positions(device_id, received_at, latitude, longitude, source, "
         "fix_quality, speed_kn, course_true, satellites, hdop) VALUES (?, ?, ?, ?, ?, 1, 8.5, 90.0, 8, 0.9)",
@@ -50,8 +57,7 @@ def _add_position(conn, device_id: int = 1, lat: float = 50.775, lon: float = -1
     )
 
 
-def _add_latest(conn, device_id: int, sentence: str, field: str, value: str,
-                ts: float | None = None):
+def _add_latest(conn, device_id: int, sentence: str, field: str, value: str, ts: float | None = None):
     ts = ts or time.time()
     conn.execute(
         "INSERT OR REPLACE INTO latest(device_id, sentence, field, value, received_at) "
@@ -110,16 +116,15 @@ class TestSignalK:
         assert resp.mimetype == "application/vnd.signalk+json"
         data = resp.get_json()
         assert data["version"] == SIGNALK_VERSION
-        assert data["server"]["id"] == "nmealog"
-        assert "endpoints" in data
+        assert data["self"].startswith("vessels.urn:mrn:signalk:uuid:")
+        discovery = client.get("/signalk").get_json()
+        assert discovery["server"]["id"] == "nmealog"
+        assert discovery["endpoints"]["v1"]["version"] == SIGNALK_VERSION
 
     def test_vessels_list(self, client):
-        resp = client.get("/signalk/v1/api/vessels/")
-        assert resp.status_code == 200
-        data = resp.get_json()
-        assert data["version"] == SIGNALK_VERSION
-        assert "vessels" in data
-        assert "self" in data["vessels"]
+        data = client.get("/signalk/v1/api/vessels/").get_json()
+        assert len(data) == 1
+        assert next(iter(data)) == next(iter(data.values()))["uuid"]
 
     def test_self_vessel_has_navigation(self, client):
         resp = client.get("/signalk/v1/api/vessels/self/")
@@ -136,7 +141,7 @@ class TestSignalK:
         assert "longitude" in pos["value"]
         assert "$source" in pos
         assert "timestamp" in pos
-        assert pos["pgn"] == 129025
+        assert "pgn" not in pos
 
     def test_position_path(self, client):
         resp = client.get("/signalk/v1/api/vessels/self/navigation/position")
@@ -145,15 +150,15 @@ class TestSignalK:
         assert "value" in data
         assert "latitude" in data["value"]
         assert "longitude" in data["value"]
-        assert data["pgn"] == 129025
+        assert "pgn" not in data
 
     def test_heading_path(self, client):
         resp = client.get("/signalk/v1/api/vessels/self/navigation/headingTrue")
         assert resp.status_code == 200
         data = resp.get_json()
         assert "value" in data
-        assert data["pgn"] == 127250
-        assert data["description"] == "Heading (True)"
+        assert "pgn" not in data
+        assert data["meta"]["description"] == "Heading (True)"
 
     def test_speed_path(self, client):
         resp = client.get("/signalk/v1/api/vessels/self/navigation/speedOverGround")
@@ -162,7 +167,7 @@ class TestSignalK:
         assert "value" in data
         # Speed should be converted to m/s
         assert abs(data["value"] - 8.5 * 0.514444) < 0.001
-        assert data["units"] == "m/s"
+        assert data["meta"]["units"] == "m/s"
 
     def test_rate_of_turn_path(self, client):
         resp = client.get("/signalk/v1/api/vessels/self/navigation/rateOfTurn")
@@ -172,7 +177,7 @@ class TestSignalK:
         # 0.5 deg/min  → rad/s
         expected = 0.5 * 3.14159 / 180 / 60
         assert abs(data["value"] - expected) < 0.001
-        assert data["units"] == "rad/s"
+        assert data["meta"]["units"] == "rad/s"
 
     def test_gnss_path(self, client):
         resp = client.get("/signalk/v1/api/vessels/self/navigation/gnss")
@@ -201,9 +206,9 @@ class TestGeoJSON:
         resp = client.get("/api/v1/positions")
         assert resp.status_code == 200
         data = resp.get_json()
-        assert "points" in data
-        assert len(data["points"]) > 0
-        assert "tz" in data
+        assert "items" in data
+        assert len(data["items"]) > 0
+        assert "receivedAt" in data["items"][0]
 
     def test_positions_geojson_mimetype(self, client):
         resp = client.get("/api/v1/positions.geojson")
@@ -251,7 +256,7 @@ class TestGeoJSON:
         conn.close()
         resp = client.get("/api/v1/positions?limit=3")
         data = resp.get_json()
-        assert len(data["points"]) <= 3
+        assert len(data["items"]) <= 3
 
     def test_position_device_filter(self, client, cfg):
         resp = client.get("/api/v1/positions.geojson?device=1")
@@ -267,41 +272,27 @@ class TestGeoJSON:
 
 
 class TestCurrent:
-    def test_current_structure(self, client):
-        resp = client.get("/api/v1/current")
-        assert resp.status_code == 200
-        data = resp.get_json()
-        assert "server" in data
-        assert "devices" in data
-        assert len(data["devices"]) > 0
+    def test_device_contract(self, client):
+        devices = client.get("/api/v1/current").json["devices"]
+        assert len(devices) == 1
+        assert devices[0] == client.get("/api/v1/devices/1/current").json
+        info = client.get("/api/v1/devices").json["devices"][0]
+        assert info["id"] == 1 and info["state"] == "connected"
+        assert "measurements" not in info
 
-    def test_current_device_fields(self, client):
-        resp = client.get("/api/v1/current")
-        data = resp.get_json()
-        device = data["devices"][0]
-        assert "id" in device
-        assert "name" in device
-        assert "state" in device
-        assert "position" in device
-        assert "values" in device
-        assert device["position"]["latitude"] == 50.775
-        assert device["position"]["longitude"] == -1.295
-        assert device["position"]["source"] == "GGA"
-
-    def test_current_live_values(self, client):
-        resp = client.get("/api/v1/current")
-        data = resp.get_json()
-        device = data["devices"][0]
-        values = device["values"]
-        assert "GGA" in values
-        assert values["GGA"]["latitude"]["value"] == "5030.1234"
-
-    def test_current_server_info(self, client):
-        resp = client.get("/api/v1/current")
-        data = resp.get_json()
-        assert "version" in data["server"]
-        assert "time" in data["server"]
-        assert "collectorAlive" in data["server"]
+    def test_vessel(self, client):
+        readings = client.get("/api/v1/vessel").json["measurements"]
+        assert readings == client.get("/api/v1/current").json["devices"][0]["measurements"]
+        assert readings["position"]["value"] == {"latitude": 50.775, "longitude": -1.295}
+        assert readings["position"]["source"]["sentence"] == "GGA"
+        assert readings["headingTrue"]["value"] == pytest.approx(180.5)
+        assert readings["headingTrue"]["unit"] == "deg"
+        assert readings["speedOverGround"]["unit"] == "kn"
+        assert readings["speedOverGround"]["value"] == pytest.approx(8.5, rel=0.00001)
+        assert readings["rateOfTurn"]["value"] == pytest.approx(0.5)
+        for node in readings.values():
+            assert node["fresh"] and node["valid"] and node["staleReason"] is None
+            assert node["expiresAt"] > node["receivedAt"]
 
 
 # ---------------------------------------------------------------------------
@@ -315,12 +306,14 @@ class TestGeoJSONLibrary:
     def test_valid_geojson_feature_collection(self, client):
         resp = client.get("/api/v1/positions.geojson")
         import geojson
+
         fc = geojson.loads(resp.get_data(as_text=True))
         assert fc.is_valid, fc.errors()
 
     def test_geojson_feature_properties(self, client):
         resp = client.get("/api/v1/positions.geojson")
         import geojson
+
         fc = geojson.loads(resp.get_data(as_text=True))
         for feature in fc["features"]:
             props = feature["properties"]
@@ -338,8 +331,7 @@ class TestGeoJSONLibrary:
 class TestAPIAccessControl:
     def test_api_disabled_returns_404(self, tmp_path):
         """When api_enabled is False, API paths should return 404."""
-        cfg = Config(data_dir=tmp_path, user="admin",
-                     password_hash=generate_password_hash(PASSWORD))
+        cfg = Config(data_dir=tmp_path, user="admin", password_hash=generate_password_hash(PASSWORD))
         app = create_app(cfg)
         app.config["TESTING"] = True
         client = app.test_client()
@@ -353,8 +345,7 @@ class TestAPIAccessControl:
 
     def test_api_subnet_restriction(self, tmp_path):
         """When subnets are set, a disallowed IP gets 403."""
-        cfg = Config(data_dir=tmp_path, user="admin",
-                     password_hash=generate_password_hash(PASSWORD))
+        cfg = Config(data_dir=tmp_path, user="admin", password_hash=generate_password_hash(PASSWORD))
         app = create_app(cfg)
         app.config["TESTING"] = True
         client = app.test_client()
@@ -362,7 +353,11 @@ class TestAPIAccessControl:
         # Enable API with a restrictive subnet
         conn = connect(cfg.db_path)
         now = time.time()
-        for key, value in (("api_enabled", True), ("api_allowed_subnets", "10.0.0.0/8")):
+        for key, value in (
+            ("api_enabled", True),
+            ("api_devices_enabled", True),
+            ("api_allowed_subnets", "10.0.0.0/8"),
+        ):
             conn.execute(
                 "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES (?, ?, ?)",
                 (key, json.dumps(value), now),
@@ -375,15 +370,18 @@ class TestAPIAccessControl:
 
     def test_api_subnet_allowed(self, tmp_path):
         """When subnets include 127.0.0.0/8, loopback is allowed."""
-        cfg = Config(data_dir=tmp_path, user="admin",
-                     password_hash=generate_password_hash(PASSWORD))
+        cfg = Config(data_dir=tmp_path, user="admin", password_hash=generate_password_hash(PASSWORD))
         app = create_app(cfg)
         app.config["TESTING"] = True
         client = app.test_client()
 
         conn = connect(cfg.db_path)
         now = time.time()
-        for key, value in (("api_enabled", True), ("api_allowed_subnets", "127.0.0.0/8")):
+        for key, value in (
+            ("api_enabled", True),
+            ("api_devices_enabled", True),
+            ("api_allowed_subnets", "127.0.0.0/8"),
+        ):
             conn.execute(
                 "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES (?, ?, ?)",
                 (key, json.dumps(value), now),
@@ -417,7 +415,7 @@ class TestConditionalRequests:
         assert r1.status_code == 200
         lm = r1.headers.get("Last-Modified")
         assert lm
-        assert r1.headers.get("Cache-Control") == "no-cache"
+        assert r1.cache_control.no_cache and r1.cache_control.private
         r2 = client.get("/api/v1/current", headers={"If-Modified-Since": lm})
         assert r2.status_code == 304
         assert r2.get_data() == b""
@@ -437,6 +435,7 @@ class TestConditionalRequests:
             stale = client.get(path, headers={"If-Modified-Since": resp.headers["Last-Modified"]})
             assert stale.status_code == 304, path
 
+
 class TestThinnedTrack:
     def _fill(self, cfg, count: int, start: float):
         conn = connect(cfg.db_path)
@@ -448,9 +447,11 @@ class TestThinnedTrack:
         start = time.time() - 10_000
         self._fill(cfg, 1000, start)
         data = client.get("/api/v1/positions?max_points=100").get_json()
-        points = data["points"]
+        points = data["items"]
         assert 90 <= len(points) <= 110
-        times = [p["t"] for p in points]
+        from datetime import datetime
+
+        times = [datetime.fromisoformat(p["receivedAt"]).timestamp() for p in points]
         # Newest first, and the thinned track still reaches the start and end.
         assert times == sorted(times, reverse=True)
         assert times[0] >= start + 990 * 10
@@ -459,8 +460,8 @@ class TestThinnedTrack:
     def test_max_points_leaves_small_results_untouched(self, client, cfg):
         start = time.time() - 1000
         self._fill(cfg, 20, start)
-        full = client.get("/api/v1/positions").get_json()["points"]
-        thinned = client.get("/api/v1/positions?max_points=100").get_json()["points"]
+        full = client.get("/api/v1/positions").get_json()["items"]
+        thinned = client.get("/api/v1/positions?max_points=100").get_json()["items"]
         assert len(thinned) == len(full)
 
     def test_max_points_applies_to_geojson(self, client, cfg):
@@ -473,3 +474,106 @@ class TestThinnedTrack:
         assert client.get("/api/v1/positions?max_points=0").status_code == 400
         assert client.get("/api/v1/positions?max_points=20001").status_code == 400
         assert client.get("/api/v1/positions?max_points=abc").status_code == 400
+
+
+def test_current_geojson_and_signalk_self(client, cfg):
+    import geojson
+
+    db = connect(cfg.db_path)
+    db.execute("INSERT INTO devices(name, host, port, created_at, updated_at) VALUES ('Zulu','z',2,0,0)")
+    now = time.time()
+    db.execute("INSERT INTO device_status(device_id,state,updated_at) VALUES (2,'connected',0)")
+    _add_position(db, 2, ts=now - 2)
+    _add_position(db, 2, lat=-33, lon=151, ts=now)
+    url = "/api/v1/current.geojson"
+    response = client.get(url)
+    assert response.mimetype == "application/geo+json"
+    assert geojson.loads(response.text).is_valid
+    data = response.get_json()
+    assert set(data) == {"type", "features"}
+    assert data["type"] == "FeatureCollection"
+    first, second = data["features"]
+    assert first["properties"]["deviceId"] == 1
+    assert second["geometry"] == {"type": "Point", "coordinates": [151, -33]}
+    assert second["properties"]["deviceName"] == "Zulu"
+    assert client.get(url + "?device=2").get_json()["features"] == [second]
+    assert client.get(url + "?device=99").get_json()["features"] == []
+    headers = {"If-Modified-Since": response.headers["Last-Modified"]}
+    assert client.get(url, headers=headers).status_code == 304
+    from nmealog import settings
+
+    settings.save(db, {"priority_position": "2,1"})
+    tree = client.get("/signalk/v1/api/").get_json()
+    alias = tree["vessels"][tree["self"].split(".", 1)[1]]
+    direct = client.get("/signalk/v1/api/vessels/self/").get_json()
+    assert direct == alias
+    assert direct["navigation"]["position"]["value"]["latitude"] == -33
+    db.execute("DELETE FROM fixes")
+    assert client.get(url).get_json()["features"] == []
+    db.close()
+
+
+@pytest.mark.parametrize("endpoint", ["current.geojson", "metrics"])
+def test_api_restrictions(client, cfg, endpoint):
+    from nmealog import settings
+
+    db = connect(cfg.db_path)
+    settings.save(db, {"api_allowed_subnets": "10.0.0.0/8"})
+    assert client.get("/api/v1/" + endpoint).status_code == 403
+    settings.save(db, {"api_enabled": False})
+    assert client.get("/api/v1/" + endpoint).status_code == 404
+    db.close()
+
+
+def test_metrics_cache(client, monkeypatch):
+    from nmealog import maintenance
+
+    assert client.get("/api/v1/metrics").status_code == 200
+    monkeypatch.setattr(maintenance, "db_stats", lambda *args: pytest.fail("uncached stats"))
+    assert client.get("/api/v1/metrics").status_code == 200
+
+
+def test_official_schemas(client, cfg):
+    from pathlib import Path
+
+    from jsonschema import Draft4Validator, FormatChecker
+    from lxml import etree
+    from referencing import Registry, Resource
+
+    from nmealog import settings
+
+    fixtures = Path(__file__).parent / "fixtures"
+    root = fixtures / "sk" / "schemas"
+    registry = Registry()
+    for path in root.rglob("*.json"):
+        schema = json.loads(path.read_text())
+        if "id" in schema:
+            registry = registry.with_resource(schema["id"].rstrip("#"), Resource.from_contents(schema))
+    db = connect(cfg.db_path)
+    settings.save(
+        db,
+        {
+            "vessel_mmsi": "235123456",
+            "vessel_name": "Test",
+            "vessel_imo": "1234567",
+            "vessel_callsign": "A1",
+            "vessel_length": "36",
+            "vessel_beam": "8",
+        },
+    )
+    db.execute(
+        "INSERT INTO devices(id,name,host,port,enabled,created_at,updated_at) VALUES (2,'backup','host',2,1,1,1)"
+    )
+    db.execute("INSERT INTO device_status(device_id,state,updated_at) VALUES (2,'connected',0)")
+    _add_position(db, 2, lat=21, lon=-153)
+    _add_latest(db, 1, "MWV", "reference", "R")
+    _add_latest(db, 1, "MWV", "wind_angle", "45")
+    db.close()
+    for path, name in [("/signalk", "discovery"), ("/signalk/v1/api/", "signalk")]:
+        schema = json.loads((root / (name + ".json")).read_text())
+        validator = Draft4Validator(schema, registry=registry, format_checker=FormatChecker())
+        validator.validate(client.get(path).get_json())
+    doc = etree.fromstring(client.get("/export.gpx", headers=AUTH).data)
+    etree.XMLSchema(etree.parse(str(fixtures / "gpx.xsd"))).assertValid(doc)
+    for path in ("/analysis", "/events", "/api/dashboard"):
+        assert client.get(path, headers=AUTH).status_code == 200

@@ -3,12 +3,14 @@
 <h1>Maintenance</h1>
 
 <h2>Database</h2>
+<p>Age limits apply to the live database. Full backups can retain older sentences. Backup and recovery copies use {{ stats.backup_bytes|size }}.</p>
+{% if growth.position_days %}<p>At the observed rate, the size limit fits up to {{ growth.position_days|round(1) }} days of positions alone.</p>{% endif %}
 <table class="stats">
   <tr><td>Database file</td><td>{{ stats.file_bytes|size }} <span class="muted">(WAL {{ stats.wal_bytes|size }})</span></td></tr>
   <tr><td>Free space inside file</td><td>{{ stats.free_bytes|size }} <span class="muted">(reclaimed automatically by pruning)</span></td></tr>
   <tr><td>Disk free</td><td>{{ stats.disk_free|size }} of {{ stats.disk_total|size }}</td></tr>
   <tr><td>Size limit</td><td>{% if s.max_db_size_mb %}{{ s.max_db_size_mb }} MB{% else %}none{% endif %}</td></tr>
-  <tr><td>Retention</td><td>sentences {{ s.sentence_retention_days or 'forever' }} days, positions {{ s.position_retention_days or 'forever' }} days</td></tr>
+  <tr><td>Retention</td><td>sentences {{ s.sentence_retention_hours or 'forever' }} hours, positions {{ s.position_retention_days ~ ' days' if s.position_retention_days else 'until size limit' }}</td></tr>
   <tr><td>Journal / auto-vacuum</td><td>{{ stats.journal_mode }} / {{ {0: 'none', 1: 'full', 2: 'incremental'}.get(stats.auto_vacuum, stats.auto_vacuum) }}</td></tr>
   <tr><td>Sentences</td><td>{{ '{:,}'.format(stats.counts.sentences) }}{% if stats.ranges.sentences[0] %} <span class="muted">from {{ stats.ranges.sentences[0]|ts }} to {{ stats.ranges.sentences[1]|ts }}</span>{% endif %}</td></tr>
   <tr><td>Positions</td><td>{{ '{:,}'.format(stats.counts.positions) }}{% if stats.ranges.positions[0] %} <span class="muted">from {{ stats.ranges.positions[0]|ts }} to {{ stats.ranges.positions[1]|ts }}</span>{% endif %}</td></tr>
@@ -50,7 +52,7 @@
       <td class="num">{{ '{:,.0f}'.format(t.rows_per_day) }}</td>
       <td class="num">{{ t.bytes_per_row|round(0)|int }} B</td>
       <td class="num">{{ t.daily_bytes|size }}</td>
-      <td class="num">{{ t.retention_days or 'forever' }}{% if t.retention_days %} days{% endif %}</td>
+      <td class="num">{{ (t.retention_days * 24)|round(1) ~ ' hours' if t.retention_days else 'until size limit' }}</td>
       <td class="num">{{ t.steady_bytes|size if t.steady_bytes is not none else 'unbounded' }}</td>
     </tr>
   {% endfor %}
@@ -63,10 +65,8 @@
 </table>
 <p class="small">
   {% if growth.cap_bytes %}Size cap: {{ growth.cap_bytes|size }}. {% else %}No size cap. {% endif %}
-  {% if growth.days_to_cap is not none %}At this rate the cap is reached in about {{ '%.0f'|format(growth.days_to_cap) }} days.
-  {% elif growth.effective_days is not none %}The cap is already reached, so the oldest data is removed to stay under it.{% endif %}
-  {% if growth.effective_days is not none and growth.days_to_cap is not none %} Once it is reached, data is kept for about {{ '%.0f'|format(growth.effective_days) }} days.
-  {% elif growth.effective_days is not none %} Data is kept for about {{ '%.0f'|format(growth.effective_days) }} days.{% endif %}
+  {% if growth.days_to_cap is not none %}Without pruning, incoming data would fill the remaining space in about {{ growth.days_to_cap|round(1) }} days.{% endif %}
+  The collector removes expired sentences and measurements before trimming positions.
 </p>
 <p class="muted small">Based on the last {{ '%.1f'|format(growth.span_hours) }} hours of data
   ({{ 'measured per-row sizes from the database' if growth.method == 'measured' else 'estimated per-row sizes; dbstat is unavailable' }}).
@@ -132,7 +132,7 @@
 {% endif %}
 
 <h2>Restore from file</h2>
-<p class="muted small">Replaces all current data and settings with the uploaded database. The current state is backed up first. Restoring a backup from a different schema version is refused.</p>
+<p class="muted small">Replaces all current data and settings with the uploaded database. The current state is backed up first. Version 1 backups are upgraded on a private copy. Other unsupported versions are refused.</p>
 <form method="post" action="{{ url_for('restore_upload') }}" enctype="multipart/form-data">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <div class="row"><label for="file">Backup file</label><input type="file" id="file" name="file" accept=".sqlite3,.db"></div>

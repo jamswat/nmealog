@@ -44,5 +44,5 @@ def load_config() -> Config:
         password_hash=os.environ.get("NMEALOG_PASSWORD_HASH") or None,
         allow_no_auth=_env_bool("NMEALOG_ALLOW_NO_AUTH"),
         secure_cookies=_env_bool("NMEALOG_SECURE_COOKIES"),
-        trust_proxy=_env_bool("NMEALOG_TRUST_PROXY", True),
+        trust_proxy=_env_bool("NMEALOG_TRUST_PROXY", False),
     )

@@ -13,6 +13,7 @@
   <div class="row"><label for="end">To (local date)</label><input type="date" id="end" name="end" value="{{ args.end or '' }}"></div>
   <div class="row"><button type="submit">Show</button>
     <a class="button" href="{{ url_for('export') }}?table=positions&amp;{{ export_query }}">Export CSV</a>
+    <a class="button" href="{{ url_for('export_gpx') }}?{{ export_query }}">Export GPX</a>
     <a class="button" href="{{ url_for('map_page') }}?{{ export_query }}">Show on map</a></div>
 </form>
 

@@ -7,7 +7,7 @@
   <tbody>
   {% for d in devices %}
     <tr>
-      <td><a href="{{ url_for('device_edit', device_id=d.id) }}">{{ d.name }}</a></td>
+      <td><a href="{{ url_for('device_edit', device_id=d.id) }}">#{{ d.id }} {{ d.name }}</a></td>
       <td class="mono">{{ d.host }}:{{ d.port }}</td>
       <td>{{ 'yes' if d.enabled else 'no' }}</td>
       <td>{{ d.state or 'idle' }}</td>

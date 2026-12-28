@@ -1,25 +1,27 @@
 from __future__ import annotations
 
+import fcntl
 import os
 import sqlite3
 import time
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 BUSY_TIMEOUT_S = 15
 
-# Migration functions keyed by (from_version, to_version).
-# Each function receives the connection and must upgrade in place.
-_MIGRATIONS: dict[tuple[int, int], callable] = {}
-
-
-def register_migration(from_version: int, to_version: int, fn: callable) -> None:
-    """Register a migration function that upgrades from from_version to to_version."""
-    _MIGRATIONS[(from_version, to_version)] = fn
-
 STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS fixes(device_id INTEGER PRIMARY KEY REFERENCES devices ON DELETE CASCADE,
+        received_at REAL, latitude REAL, longitude REAL, source TEXT, fix_quality INTEGER,
+        speed_kn REAL, course_true REAL, satellites INTEGER, hdop REAL, valid INTEGER)""",
+    """CREATE TABLE IF NOT EXISTS measurements(device_id INTEGER REFERENCES devices ON DELETE CASCADE,
+        received_at REAL, payload TEXT)""",
+    "CREATE INDEX IF NOT EXISTS samples_time ON measurements(received_at)",
+    """CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, received_at REAL, device_id INTEGER,
+        category TEXT, severity TEXT, detail TEXT)""",
+    "CREATE INDEX IF NOT EXISTS events_time ON events(received_at)",
     """CREATE TABLE IF NOT EXISTS meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL)""",
@@ -120,33 +122,40 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         conn.execute("COMMIT")
 
 
-def migrate(conn: sqlite3.Connection, target_version: int = SCHEMA_VERSION) -> None:
-    """Migrate the database to *target_version*, running each step in order."""
-    version = int(get_meta(conn, "schema_version", "0"))
-    while version < target_version:
-        next_version = version + 1
-        key = (version, next_version)
-        fn = _MIGRATIONS.get(key)
-        if fn is None:
-            raise RuntimeError(
-                f"No migration path from schema version {version} to {next_version}"
-            )
-        fn(conn)
-        set_meta(conn, "schema_version", str(next_version))
-        version = next_version
+def init_db(conn: sqlite3.Connection, *, private=False) -> None:
+    from . import maintenance
 
-
-def init_db(conn: sqlite3.Connection) -> None:
-    with transaction(conn):
-        for statement in STATEMENTS:
-            conn.execute(statement)
-        conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
-            (str(SCHEMA_VERSION),),
-        )
-    version = int(get_meta(conn, "schema_version", "0"))
-    if version != SCHEMA_VERSION:
-        migrate(conn, SCHEMA_VERSION)
+    path = conn.execute("PRAGMA database_list").fetchone()[2]
+    # Never close another descriptor for the database inode while SQLite holds POSIX locks.
+    with open(path + ".migration.lock" if path else os.devnull, "ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        existing = conn.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone()
+        old = int(get_meta(conn, "schema_version", "0")) if existing else None
+        if old not in (None, 1, SCHEMA_VERSION):
+            raise RuntimeError("Unsupported database version")
+        if old == 1 and not private:
+            recovery = maintenance.create_backup(conn, Path(path).parent / "recovery", 3)
+            maintenance.validate_database(recovery, legacy=True)
+        with transaction(conn):
+            for statement in STATEMENTS:
+                conn.execute(statement)
+            if old == 1:
+                conn.execute("DELETE FROM settings WHERE key='sentence_retention_days'")
+                for key, value in {
+                    "sentence_retention_hours": 1,
+                    "position_retention_days": 0,
+                    "max_db_size_mb": 1024,
+                    "position_interval_s": 30,
+                }.items():
+                    conn.execute(
+                        "INSERT OR REPLACE INTO settings VALUES (?,?,?)", (key, str(value), time.time())
+                    )
+                log_action(
+                    conn, "upgrade", "storage", "1 hour raw, 30 second fixes, no position age limit, 1024 MiB"
+                )
+            if not get_meta(conn, "vessel_uuid"):
+                set_meta(conn, "vessel_uuid", str(uuid.uuid4()))
+            set_meta(conn, "schema_version", str(SCHEMA_VERSION))
 
 
 def get_meta(conn: sqlite3.Connection, key: str, default: str | None = None) -> str | None:
@@ -156,8 +165,7 @@ def get_meta(conn: sqlite3.Connection, key: str, default: str | None = None) -> 
 
 def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
     conn.execute(
-        "INSERT INTO meta(key, value) VALUES (?, ?) "
-        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         (key, str(value)),
     )
 

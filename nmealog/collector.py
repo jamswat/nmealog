@@ -1,10 +1,10 @@
 """Collector: one persistent TCP connection per device, parsed and written to SQLite in batches."""
+
 from __future__ import annotations
 
 import json
 import logging
 import os
-import queue
 import socket
 import sqlite3
 import threading
@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import maintenance
+from . import maintenance, monitoring
 from . import settings as app_settings
 from .config import Config
 from .db import connect, get_meta, init_db, log_action, set_meta, transaction
@@ -56,6 +56,7 @@ class FlushJob:
     sentences: list[tuple]
     positions: list[tuple]
     latest: list[tuple]
+    fix: tuple | None = None
     ok_delta: int = 0
     bad_delta: int = 0
     bytes_delta: int = 0
@@ -81,14 +82,15 @@ class Writer(threading.Thread):
         self.db_path = db_path
         self.shared = shared
         self._stop_event = threading.Event()
-        self._queue: queue.Queue[FlushJob | None] = queue.Queue()
+        self.drops = 0
+        self._queued_rows = 0
         self._pending: deque[FlushJob] = deque()
         self.conn: sqlite3.Connection | None = None
         # Performance metrics, read by the manager thread for the heartbeat.
-        self._stats_lock = threading.Lock()
-        self._pending_rows = 0                     # rows queued but not yet written
-        self._rows_written = 0                     # sentences + positions this run
-        self._bytes_received = 0                   # device bytes buffered this run
+        self._stats_lock = threading.Condition()
+        self._pending_rows = 0  # rows queued but not yet written
+        self._rows_written = 0  # sentences + positions this run
+        self._bytes_received = 0  # device bytes buffered this run
         self._flush_counts = 0
         self._flush_times: deque[float] = deque(maxlen=PERF_FLUSH_HISTORY)
         self._samples: deque[tuple[float, int, int, int]] = deque()  # (time, sentences, positions, bytes)
@@ -96,53 +98,38 @@ class Writer(threading.Thread):
     def submit(self, job: FlushJob) -> None:
         with self._stats_lock:
             self._pending_rows += job.row_count()
-        self._queue.put(job)
+            self._queued_rows += job.row_count()
+            self._pending.append(job)
+            self._trim()
+            self._stats_lock.notify()
 
     def stop(self) -> None:
-        self._stop_event.set()
-        self._queue.put(None)  # wake the loop so it drains before exiting
+        with self._stats_lock:
+            self._stop_event.set()
+            self._stats_lock.notify()
 
     def run(self) -> None:
         self.conn = connect(self.db_path)
         try:
-            while not self._stop_event.is_set():
-                try:
-                    item = self._queue.get(timeout=0.25)
-                except queue.Empty:
-                    # Retry a batch that was kept back after a write error.
-                    self._write()
-                    continue
-                if item is None:  # sentinel: loop around, stop_event is set
-                    continue
-                self._pending.append(item)
-                for _ in range(self._queue.qsize()):
-                    try:
-                        job = self._queue.get_nowait()
-                    except queue.Empty:
-                        break
-                    if job is not None:
-                        self._pending.append(job)
-                self._write()
-        finally:
-            # Workers can submit a final batch while shutting down; drain it.
             while True:
-                try:
-                    job = self._queue.get_nowait()
-                except queue.Empty:
-                    break
-                if job is not None:
-                    self._pending.append(job)
-            while self._pending:
-                self._write()
+                with self._stats_lock:
+                    self._stats_lock.wait_for(lambda: self._pending or self._stop_event.is_set())
+                    if not self._pending:
+                        break
+                    job = self._pending.popleft()
+                    self._queued_rows -= job.row_count()
+                self._write(job)
+        finally:
             self.conn.close()
 
-    def _write(self) -> None:
-        if not self._pending:
-            return
-        job = self._pending.popleft()
+    def _write(self, job: FlushJob) -> None:
         started = time.monotonic()
         try:
             with transaction(self.conn):
+                if job.fix == ():
+                    self.conn.execute("UPDATE fixes SET valid=0 WHERE device_id=?", (job.device_id,))
+                elif job.fix:
+                    self.conn.execute("INSERT OR REPLACE INTO fixes VALUES(?,?,?,?,?,?,?,?,?,?,1)", job.fix)
                 if job.sentences:
                     self.conn.executemany(
                         "INSERT INTO sentences(device_id, received_at, talker, sentence, checksum_ok, raw, fields) "
@@ -168,24 +155,34 @@ class Writer(threading.Thread):
                     "sentences_bad = sentences_bad + ?, bytes_in = bytes_in + ?, "
                     "last_seen = COALESCE(?, last_seen), gps_time = COALESCE(?, gps_time), "
                     "clock_offset_s = COALESCE(?, clock_offset_s), updated_at = ? WHERE device_id = ?",
-                    (job.ok_delta, job.bad_delta, job.bytes_delta, job.last_seen, job.gps_time,
-                     job.clock_offset, time.time(), job.device_id),
+                    (
+                        job.ok_delta,
+                        job.bad_delta,
+                        job.bytes_delta,
+                        job.last_seen,
+                        job.gps_time,
+                        job.clock_offset,
+                        time.time(),
+                        job.device_id,
+                    ),
                 )
             self.shared.storage_error = None
             self._record_success(job, started)
         except sqlite3.IntegrityError as exc:
             # Usually the device was deleted while this batch was in flight.
-            log.warning("writer: dropped %s sentences for device %s: %s",
-                        len(job.sentences), job.device_id, exc)
+            log.warning(
+                "writer: dropped %s sentences for device %s: %s", len(job.sentences), job.device_id, exc
+            )
             with self._stats_lock:
                 self._pending_rows -= job.row_count()
         except sqlite3.Error as exc:
             log.error("writer: write failed, keeping batch: %s", exc)
             self.shared.storage_error = str(exc)
-            self._pending.appendleft(job)
-            total = self._trim()
-            if total:
-                time.sleep(0.25)  # don't hot-loop while the database is wedged
+            with self._stats_lock:
+                self._pending.appendleft(job)
+                self._queued_rows += job.row_count()
+                self._trim()
+            time.sleep(0.25)  # Back off even when only status updates are queued.
 
     def _record_success(self, job: FlushJob, started: float) -> None:
         with self._stats_lock:
@@ -220,6 +217,7 @@ class Writer(threading.Thread):
             flushes = self._flush_counts
         return {
             "pending_rows": pending,
+            "dropped_batches": self.drops,
             "rows_written_total": rows_written,
             "bytes_total": bytes_total,
             "flushes": flushes,
@@ -231,12 +229,14 @@ class Writer(threading.Thread):
             "window_s": round(span_s, 1),
         }
 
-    def _trim(self) -> int:
-        """Drop the oldest pending jobs until the backlog fits in memory."""
-        total = sum(j.row_count() for j in self._pending)
-        while total > MAX_PENDING and self._pending:
-            total -= self._pending.popleft().row_count()
-        return total
+    def _trim(self) -> None:
+        """Bound waiting rows and status-only jobs under the condition lock."""
+        while self._queued_rows > MAX_PENDING or len(self._pending) > MAX_PENDING:
+            self.drops += 1
+            dropped = self._pending.popleft()
+            self._queued_rows -= dropped.row_count()
+            self._pending_rows -= dropped.row_count()
+            log.warning("writer: backlog full, dropped batch for device %s", dropped.device_id)
 
 
 class Shared:
@@ -260,6 +260,7 @@ class DeviceWorker(threading.Thread):
         self.conn: sqlite3.Connection | None = None
         self._last_flush = 0.0
         self._last_position_at = 0.0
+        self._fix_details = None
         self._reset_motion()
         self._reset_sky()
         self._reset_pending()
@@ -275,6 +276,7 @@ class DeviceWorker(threading.Thread):
         self._combined_pos_at = 0.0
 
     def _reset_pending(self) -> None:
+        self.pending_fix = None
         self.pending_sentences: list[tuple] = []
         self.pending_positions: list[tuple] = []
         self.pending_latest: dict[tuple[str, str], tuple[str, float]] = {}
@@ -314,8 +316,7 @@ class DeviceWorker(threading.Thread):
                     timeout=self.shared.settings["connect_timeout_s"],
                 )
             except OSError as exc:
-                self._status(state="retrying", last_error=f"connect failed: {exc}",
-                             last_error_at=time.time())
+                self._status(state="retrying", last_error=f"connect failed: {exc}", last_error_at=time.time())
                 log.warning("%s: connect to %s:%s failed: %s", spec.name, spec.host, spec.port, exc)
                 self._stop_event.wait(delay)
                 delay = min(delay * 2, RECONNECT_MAX_S)
@@ -325,6 +326,8 @@ class DeviceWorker(threading.Thread):
             self._reset_motion()
             self._reset_sky()
             log.info("%s: connected to %s:%s", spec.name, spec.host, spec.port)
+            # Keep diagnostics across reconnects. Only post-connect samples qualify as fresh.
+            self._fix_details = None
             self._status(state="connected", connected_at=time.time(), last_error=None)
             reason = self._read(sock)
             sock.close()
@@ -337,6 +340,7 @@ class DeviceWorker(threading.Thread):
     def _read(self, sock: socket.socket) -> str:
         sock.settimeout(RECV_TIMEOUT_S)
         buf = bytearray()
+        discarding = False
         last_data = time.monotonic()
         while not self._stop_event.is_set():
             idle_limit = self.shared.settings["idle_timeout_s"]
@@ -359,10 +363,17 @@ class DeviceWorker(threading.Thread):
                 if nl < 0:
                     break
                 line = bytes(buf[:nl])
-                del buf[:nl + 1]
-                self._handle_line(line)
+                del buf[: nl + 1]
+                if discarding:
+                    discarding = False
+                elif len(line) > MAX_LINE_BYTES:
+                    self.bad_delta += 1
+                else:
+                    self._handle_line(line)
             if len(buf) > MAX_LINE_BYTES:
-                self.bad_delta += 1
+                if not discarding:
+                    self.bad_delta += 1
+                discarding = True
                 buf.clear()
             self._maybe_flush()
         return "stopped"
@@ -398,7 +409,11 @@ class DeviceWorker(threading.Thread):
         self._update_motion(parsed, now)
 
         for field, value in parsed.fields.items():
-            if parsed.sentence == "GSA" and field in _GSA_DOP_FIELDS and not self._take_gsa_dop(parsed.talker, now):
+            if (
+                parsed.sentence == "GSA"
+                and field in _GSA_DOP_FIELDS
+                and not self._take_gsa_dop(parsed.talker, now)
+            ):
                 continue
             if parsed.sentence == "GSV" and field == "num_sv_in_view":
                 continue
@@ -412,13 +427,35 @@ class DeviceWorker(threading.Thread):
         pos = parsed.position
         if pos is not None and not self._take_position(parsed.talker, now):
             pos = None
-        if store and pos is not None and now - self._last_position_at >= settings["position_interval_s"]:
-            self._last_position_at = now
+        if (
+            parsed.sentence in ("GGA", "GNS", "RMC", "GLL")
+            and parsed.position is None
+            and (parsed.talker == "GN" or now - self._combined_pos_at > COMBINED_SOLUTION_MAX_AGE_S)
+        ):
+            self._fix_details = None
+            self.pending_fix = ()
+        if pos is not None:
             speed_kn, course_true = self._position_motion(pos, now)
-            self.pending_positions.append((
-                self.spec.id, now, pos.latitude, pos.longitude, pos.source,
-                pos.fix_quality, speed_kn, course_true, pos.satellites, pos.hdop,
-            ))
+            if pos.source in ("GGA", "GNS"):
+                self._fix_details = (now, pos.fix_quality, pos.satellites, pos.hdop)
+            quality, satellites, hdop = pos.fix_quality, pos.satellites, pos.hdop
+            if self._fix_details and now - self._fix_details[0] < 2:
+                _, quality, satellites, hdop = self._fix_details
+            self.pending_fix = (
+                self.spec.id,
+                now,
+                pos.latitude,
+                pos.longitude,
+                pos.source,
+                quality,
+                speed_kn,
+                course_true,
+                satellites,
+                hdop,
+            )
+            if store and now - self._last_position_at >= settings["position_interval_s"]:
+                self._last_position_at = now
+                self.pending_positions.append(self.pending_fix)
 
     def _update_motion(self, parsed: Parsed, now: float) -> None:
         """Remember the latest speed and course for position sentences without them."""
@@ -483,10 +520,17 @@ class DeviceWorker(threading.Thread):
 
     def _queue_sentence(self, now: float, parsed: Parsed, text: str) -> None:
         checksum = None if parsed.checksum_ok is None else int(parsed.checksum_ok)
-        self.pending_sentences.append((
-            self.spec.id, now, parsed.talker, parsed.sentence, checksum, text,
-            json.dumps(parsed.fields, separators=(",", ":")),
-        ))
+        self.pending_sentences.append(
+            (
+                self.spec.id,
+                now,
+                parsed.talker,
+                parsed.sentence,
+                checksum,
+                text,
+                json.dumps(parsed.fields, separators=(",", ":")),
+            )
+        )
 
     def _maybe_flush(self) -> None:
         if time.monotonic() - self._last_flush >= FLUSH_INTERVAL_S:
@@ -494,8 +538,15 @@ class DeviceWorker(threading.Thread):
 
     def _flush(self) -> None:
         self._last_flush = time.monotonic()
-        has_work = (self.pending_sentences or self.pending_positions or self.pending_latest
-                    or self.ok_delta or self.bad_delta or self.bytes_delta or self.last_seen)
+        has_work = (
+            self.pending_sentences
+            or self.pending_positions
+            or self.pending_latest
+            or self.ok_delta
+            or self.bad_delta
+            or self.bytes_delta
+            or self.last_seen
+        )
         if not has_work:
             return
         writer = self.shared.writer
@@ -503,18 +554,21 @@ class DeviceWorker(threading.Thread):
             # No writer yet (startup) or already gone (shutdown): drop the batch.
             self._reset_pending()
             return
-        writer.submit(FlushJob(
-            device_id=self.spec.id,
-            sentences=self.pending_sentences,
-            positions=self.pending_positions,
-            latest=[(self.spec.id, s, f, v, t) for (s, f), (v, t) in self.pending_latest.items()],
-            ok_delta=self.ok_delta,
-            bad_delta=self.bad_delta,
-            bytes_delta=self.bytes_delta,
-            last_seen=self.last_seen,
-            gps_time=self.gps_time,
-            clock_offset=self.clock_offset,
-        ))
+        writer.submit(
+            FlushJob(
+                device_id=self.spec.id,
+                fix=self.pending_fix,
+                sentences=self.pending_sentences,
+                positions=self.pending_positions,
+                latest=[(self.spec.id, s, f, v, t) for (s, f), (v, t) in self.pending_latest.items()],
+                ok_delta=self.ok_delta,
+                bad_delta=self.bad_delta,
+                bytes_delta=self.bytes_delta,
+                last_seen=self.last_seen,
+                gps_time=self.gps_time,
+                clock_offset=self.clock_offset,
+            )
+        )
         self._reset_pending()
 
     def _status(self, **fields: Any) -> None:
@@ -548,10 +602,18 @@ class Collector:
         log.info("collector started, database %s", self.cfg.db_path)
         last_heartbeat = 0.0
         last_wal_check = 0.0
+        restored = get_meta(conn, "restore_epoch")
+        monitor = monitoring.Monitor(conn, self.cfg)
         relay_key = None
         try:
             while not self.stop_event.is_set():
                 try:
+                    if restored != get_meta(conn, "restore_epoch"):
+                        for worker in self.workers.values():
+                            worker.stop()
+                        monitor.close()
+                        monitor = monitoring.Monitor(conn, self.cfg)
+                        restored = get_meta(conn, "restore_epoch")
                     self.shared.settings = app_settings.load(conn)
                     relay_key = self._sync_relay(self.shared.settings, relay_key)
                     self._reconcile(conn)
@@ -562,9 +624,15 @@ class Collector:
                     if now - last_heartbeat >= HEARTBEAT_INTERVAL_S:
                         self._heartbeat(conn, now)
                         last_heartbeat = now
+                    selected = monitor.tick(self.shared, now)
+                    if self.shared.settings["relay_auto"]:
+                        self.shared.relay_source_id = selected
                     self._maintenance(conn, self.shared.settings, now)
-                except sqlite3.Error as exc:
-                    log.error("manager database error: %s", exc)
+                    monitor.change("maintenance", None, "ok", "info")
+
+                except (sqlite3.Error, OSError) as exc:
+                    log.exception("manager storage error")
+                    monitor.change("maintenance", None, str(exc), "error")
                 self.stop_event.wait(TICK_S)
         finally:
             for worker in self.workers.values():
@@ -572,6 +640,7 @@ class Collector:
             for worker in self.workers.values():
                 worker.join(timeout=10)
             self.workers.clear()
+            monitor.close()
             self._stop_relay()
             if self.writer is not None:
                 self.writer.stop()
@@ -593,7 +662,8 @@ class Collector:
         key = None
         if settings["relay_enabled"]:
             key = (settings["relay_port"], settings["relay_advertise"], settings["relay_name"])
-        self.shared.relay_source_id = settings["relay_device_id"]
+        if not settings["relay_auto"]:
+            self.shared.relay_source_id = settings["relay_device_id"]
         if key == current_key:
             return current_key
         self._stop_relay()
@@ -614,8 +684,7 @@ class Collector:
 
     def _reconcile(self, conn: sqlite3.Connection) -> None:
         rows = conn.execute("SELECT id, name, host, port, enabled FROM devices").fetchall()
-        wanted = {r["id"]: DeviceSpec(r["id"], r["name"], r["host"], r["port"])
-                  for r in rows if r["enabled"]}
+        wanted = {r["id"]: DeviceSpec(r["id"], r["name"], r["host"], r["port"]) for r in rows if r["enabled"]}
         for device_id, worker in list(self.workers.items()):
             spec = wanted.get(device_id)
             if spec is None or spec != worker.spec or not worker.is_alive():
@@ -641,8 +710,20 @@ class Collector:
         set_meta(conn, "collector_heartbeat", json.dumps(payload))
 
     def _maintenance(self, conn: sqlite3.Connection, settings: dict[str, Any], now: float) -> None:
-        if settings["auto_maintenance"] and now - float(get_meta(conn, "last_maintenance_at", "0")) \
-                >= settings["maintenance_interval_min"] * 60:
+        if (
+            settings["auto_maintenance"]
+            and settings["sentence_retention_hours"]
+            and now - getattr(self, "last_expiry", 0) >= 60
+        ):
+            maintenance._delete_all_matching(
+                conn, "sentences", "received_at < ?", (now - settings["sentence_retention_hours"] * 3600,)
+            )
+            self.last_expiry = now
+        if (
+            settings["auto_maintenance"]
+            and now - float(get_meta(conn, "last_maintenance_at", "0"))
+            >= settings["maintenance_interval_min"] * 60
+        ):
             set_meta(conn, "last_maintenance_at", str(now))
             removed = maintenance.apply_retention(conn, self.cfg.db_path, settings, now)
             if any(removed.values()):
@@ -650,9 +731,14 @@ class Collector:
                 log_action(conn, "auto", "prune", detail)
                 log.info("maintenance removed %s", detail)
 
-        if settings["auto_backup"] and now - float(get_meta(conn, "last_backup_at", "0")) \
-                >= settings["backup_interval_h"] * 3600:
-            path = maintenance.create_backup(conn, self.cfg.backup_dir, settings["backup_keep"])
+        if (
+            settings["auto_backup"]
+            and now - float(get_meta(conn, "last_backup_at", "0")) >= settings["backup_interval_h"] * 3600
+        ):
+            try:
+                path = maintenance.create_backup(conn, self.cfg.backup_dir, settings["backup_keep"])
+            except (OSError, sqlite3.Error) as exc:
+                raise OSError(f"Automatic backup failed: {exc}") from exc
             set_meta(conn, "last_backup_at", str(now))
             log_action(conn, "auto", "backup", path.name)
             log.info("backup written to %s", path)

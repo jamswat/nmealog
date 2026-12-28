@@ -63,7 +63,7 @@ def test_size_limit_is_enforced_oldest_first(db):
 def test_size_limit_zero_means_unlimited(db):
     conn, path = db
     _fill_sentences(conn, 100, time.time())
-    assert maintenance.enforce_size_limit(conn, path, 0) == {"sentences": 0, "positions": 0}
+    assert maintenance.enforce_size_limit(conn, path, 0) == {"measurements": 0, "sentences": 0, "positions": 0}
 
 
 def test_clear_device_removes_its_data_only(db):
@@ -170,3 +170,40 @@ def test_growth_estimate_needs_an_hour_of_data(db):
     conn, path = db
     est = maintenance.growth_estimate(conn, path, settings.defaults(), time.time())
     assert est["enough_data"] is False
+
+
+def test_concurrent_backups(db, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    conn, _ = db
+    path = conn.execute("PRAGMA database_list").fetchone()[2]
+
+    def snapshot(_):
+        source = connect(path)
+        try:
+            return maintenance.create_backup(source, tmp_path, 15)
+        finally:
+            source.close()
+
+    with ThreadPoolExecutor(4) as pool:
+        copies = set(pool.map(snapshot, range(12)))
+    assert len(copies) == 12
+    for copy in copies:
+        maintenance.validate_database(copy)
+
+
+def test_missing_restore_and_failed_backup(db, tmp_path, monkeypatch):
+    conn, _ = db
+    missing = tmp_path / "missing"
+    for operation in (maintenance.validate_database, lambda p: maintenance.restore_database(conn, p)):
+        with pytest.raises(ValueError):
+            operation(missing)
+        assert not missing.exists()
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(maintenance.os, "replace", fail)
+    with pytest.raises(OSError):
+        maintenance.create_backup(conn, missing, 1)
+    assert not list(missing.glob("tmp*"))

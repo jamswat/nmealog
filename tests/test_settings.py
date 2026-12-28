@@ -34,7 +34,7 @@ def test_invalid_values_are_rejected_with_per_field_errors(conn):
     with pytest.raises(settings.ValidationError) as exc:
         settings.save(conn, {"position_interval_s": "0", "display_tz": "Mars/Olympus", "backup_keep": "x"})
     assert set(exc.value.errors) == {"position_interval_s", "display_tz", "backup_keep"}
-    assert settings.load(conn)["position_interval_s"] == 60  # nothing was written
+    assert settings.load(conn)["position_interval_s"] == 30  # nothing was written
 
 
 def test_timezone_is_validated(conn):
@@ -54,3 +54,10 @@ def test_changes_are_logged(conn):
     row = conn.execute("SELECT actor, action, detail FROM maintenance_log").fetchone()
     assert row["actor"] == "tester" and row["action"] == "settings"
     assert "max_db_size_mb" in row["detail"]
+
+
+@pytest.mark.parametrize("invalid", ["::1/128", "10.1.1.1/8", "bad", "10.0.0.0/8,"])
+def test_invalid_api_networks(conn, invalid):
+    with pytest.raises(settings.ValidationError):
+        settings.save(conn, {"api_allowed_subnets": invalid, "api_enabled": True})
+    assert not settings.load(conn)["api_enabled"]

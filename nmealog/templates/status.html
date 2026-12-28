@@ -1,10 +1,13 @@
 {% extends "base.html" %}
 {% block content %}
-<h1>Status</h1>
+<h1 id="vessel">Vessel</h1>
+<div id="readings" class="readings">Loading instruments…</div>
+<h2>Recent events</h2><ul id="recent"></ul>
+<h2>Device status</h2><p class="muted">Snapshot at page load. Refresh to update diagnostics.</p>
 
 {% for w in warnings %}<p class="warning">{{ w }}</p>{% endfor %}
 
-<table>
+<div class="scroll-table"><table>
   <thead>
     <tr><th>Device</th><th>State</th><th>Last seen</th><th>Fix</th><th>Last position</th><th class="num">Sentences</th><th class="num">Bad</th><th class="num">Bytes</th><th>Last error</th></tr>
   </thead>
@@ -25,13 +28,13 @@
     <tr><td colspan="9" class="muted">No devices. <a href="{{ url_for('devices') }}">Add one</a>.</td></tr>
   {% endfor %}
   </tbody>
-</table>
+</table></div>
 
 <h2>Live values</h2>
 {% for d in devices if d.live %}
 <details{% if loop.index <= 2 %} open{% endif %}>
   <summary>{{ d.name }} <span class="muted">({{ d.live|length }} sentence types)</span></summary>
-  <table>
+  <div class="scroll-table"><table>
     <thead><tr><th>Sentence</th><th>Field</th><th>Value</th><th>Updated</th></tr></thead>
     <tbody>
     {% for sentence, fields in d.live.items()|sort %}
@@ -45,7 +48,7 @@
       {% endfor %}
     {% endfor %}
     </tbody>
-  </table>
+  </table></div>
 </details>
 {% else %}
 <p class="muted">No values received yet.</p>
@@ -58,10 +61,12 @@
   <tr><td>Advertised over mDNS</td><td>{{ 'yes, _nmea-0183._tcp' if heartbeat.relay.advertised else 'no' }}</td></tr>
   <tr><td>Clients connected</td><td>{{ heartbeat.relay.clients }}</td></tr>
   <tr><td>Sentences sent</td><td>{{ heartbeat.relay.sent }}{% if heartbeat.relay.dropped %} <span class="muted">({{ heartbeat.relay.dropped }} dropped)</span>{% endif %}</td></tr>
-</table>
+</table></div>
 {% endif %}
 
 {% if heartbeat %}
-<p class="small muted">Collector last reported {{ heartbeat.ts|ago }} (pid {{ heartbeat.pid }}). Settings: position every {{ s.position_interval_s }} s, sentences kept {{ s.sentence_retention_days or 'forever' }} days.</p>
+<p class="small muted">Collector last reported {{ heartbeat.ts|ago }} (pid {{ heartbeat.pid }}). Settings: position every {{ s.position_interval_s }} s, sentences kept {{ s.sentence_retention_hours or 'forever' }} hours.</p>
 {% endif %}
 {% endblock %}
+
+{% block scripts %}<script src="{{ url_for('static',filename='dashboard.js') }}"></script>{% endblock %}

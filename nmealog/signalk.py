@@ -7,29 +7,30 @@ Position, GNSS, heading, depth, wind and weather values are populated when
 the device sends the corresponding NMEA 0183 sentences.  All angles are in
 radians, as the specification requires.
 """
+
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 import time
 from datetime import UTC, datetime
 from typing import Any
 
+from .db import get_meta, set_meta
 from .nmea import as_float, sentence_valid
 
 __all__ = [
-    "SELF_URN",
     "SIGNALK_VERSION",
     "build_vessel",
-    "build_vessel_for_device",
     "fetch_latest",
     "field_to_signalk",
     "iso_time",
-    "self_device",
+    "model",
 ]
 
 SIGNALK_VERSION = "1.8.4"
-SELF_URN = "urn:mrn:signalk:uuid:nmealog"
+
 
 # Values of navigation.gnss.methodQuality (Signal K 1.8.4 enum).  GGA quality
 # codes 0-8 index this tuple directly.
@@ -185,7 +186,7 @@ _FIELD_MAP: dict[tuple[str, str], SignalKMap] = {
         "pgn": 129026,
         "description": "Speed Over Ground",
         "units": "m/s",
-        "converter": lambda v: float(v) * 0.514444,  # kn → m/s
+        "converter": lambda v: float(v) * (1852 / 3600),  # kn → m/s
     },
     ("RMC", "true_course"): {
         "ctx": "courseOverGroundTrue",
@@ -207,7 +208,7 @@ _FIELD_MAP: dict[tuple[str, str], SignalKMap] = {
         "pgn": 129026,
         "description": "Speed Over Ground",
         "units": "m/s",
-        "converter": lambda v: float(v) * 0.514444,
+        "converter": lambda v: float(v) * (1852 / 3600),
     },
     # --- Heading (HDT) ---
     ("HDT", "heading"): {
@@ -313,7 +314,7 @@ _FIELD_MAP: dict[tuple[str, str], SignalKMap] = {
         "ctx": "environment.outside.relativeHumidity",
         "pgn": 130313,
         "description": "Outside Relative Humidity",
-        "units": "",
+        "units": "ratio",
         "converter": lambda v: float(v) / 100.0,  # percent → ratio
     },
     ("MDA", "dew_point"): {
@@ -342,7 +343,7 @@ _FIELD_MAP: dict[tuple[str, str], SignalKMap] = {
         "pgn": 130306,
         "description": "Wind Speed (True)",
         "units": "m/s",
-        "converter": lambda v: float(v) * 0.514444,
+        "converter": lambda v: float(v) * (1852 / 3600),
     },
     ("MDA", "wind_speed_meters"): {
         "ctx": "environment.wind.speedTrue",
@@ -362,6 +363,7 @@ def field_to_signalk(sentence: str, field: str) -> SignalKMap | None:
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+
 
 def iso_time(epoch: float) -> str:
     """Format a Unix epoch timestamp as ISO 8601 in UTC."""
@@ -393,19 +395,6 @@ def _set_path(root: dict[str, Any], dotted: str, value: Any) -> None:
     target[parts[-1]] = value
 
 
-def _get_path(root: dict[str, Any], dotted: str) -> Any:
-    """Walk a dotted path in a nested dict; return None if any key is missing."""
-    parts = dotted.split(".")
-    target = root
-    for part in parts:
-        if not isinstance(target, dict):
-            return None
-        target = target.get(part)
-        if target is None:
-            return None
-    return target
-
-
 def _sensor_node(
     ctx: str,
     value: Any,
@@ -414,11 +403,15 @@ def _sensor_node(
     pgn: int,
     description: str,
     units: str,
+    valid: bool,
 ) -> dict[str, Any]:
     return {
         "value": value,
         "$source": source_label,
         "timestamp": iso_time(received_at),
+        "received_at": received_at,
+        "sentence": "MWV",
+        "valid": valid,
         "pgn": pgn,
         "description": description,
         "units": units,
@@ -432,7 +425,7 @@ _MWV_REFERENCE_PATHS = {
     "R": ("angleApparent", "speedApparent"),
     "T": ("angleTrueWater", "speedTrue"),
 }
-_WIND_SPEED_TO_MS = {"N": 0.514444, "M": 1.0, "K": 1000.0 / 3600.0, "S": 0.44704}
+_WIND_SPEED_TO_MS = {"N": (1852 / 3600), "M": 1.0, "K": 1000.0 / 3600.0, "S": 0.44704}
 
 
 def _bow_angle_radians(degrees: float) -> float:
@@ -446,16 +439,16 @@ def _apply_mwv(
     device_id: int,
     source_label: str,
     now: float,
+    expiry,
+    diagnostics=False,
 ) -> None:
     """Add apparent/true wind from an MWV sentence, honouring its reference and units."""
-    rows = {
-        row["field"]: row for row in latest
-        if row["device_id"] == device_id and row["sentence"] == "MWV"
-    }
+    rows = {row["field"]: row for row in latest if row["device_id"] == device_id and row["sentence"] == "MWV"}
     if not rows:
         return
     status = rows.get("status")
-    if status is not None and str(status["value"]).strip().upper() != "A":
+    valid = status is None or str(status["value"]).strip().upper() == "A"
+    if not valid and not diagnostics:
         return
     reference = rows.get("reference")
     paths = _MWV_REFERENCE_PATHS.get(str(reference["value"]).strip().upper()) if reference else None
@@ -464,14 +457,22 @@ def _apply_mwv(
     angle_path, speed_path = paths
 
     angle = rows.get("wind_angle")
-    if angle is not None and now - angle["received_at"] <= _timeout_for(f"environment.wind.{angle_path}"):
+    if angle is not None and now - angle["received_at"] <= expiry(f"environment.wind.{angle_path}"):
         value = as_float(angle["value"])
         if value is not None:
             _set_path(
-                navigation, f"environment.wind.{angle_path}",
-                _sensor_node(f"environment.wind.{angle_path}", _bow_angle_radians(value),
-                             angle["received_at"], source_label, 130306,
-                             "Wind Angle", "rad"),
+                navigation,
+                f"environment.wind.{angle_path}",
+                _sensor_node(
+                    f"environment.wind.{angle_path}",
+                    _bow_angle_radians(value),
+                    angle["received_at"],
+                    source_label,
+                    130306,
+                    "Wind Angle",
+                    "rad",
+                    valid,
+                ),
             )
 
     speed = rows.get("wind_speed")
@@ -480,11 +481,20 @@ def _apply_mwv(
         factor = _WIND_SPEED_TO_MS.get(str(units["value"]).strip().upper())
         value = as_float(speed["value"])
         ctx = f"environment.wind.{speed_path}"
-        if factor is not None and value is not None and now - speed["received_at"] <= _timeout_for(ctx):
+        if factor is not None and value is not None and now - speed["received_at"] <= expiry(ctx):
             _set_path(
-                navigation, ctx,
-                _sensor_node(ctx, value * factor, speed["received_at"], source_label, 130306,
-                             "Wind Speed", "m/s"),
+                navigation,
+                ctx,
+                _sensor_node(
+                    ctx,
+                    value * factor,
+                    speed["received_at"],
+                    source_label,
+                    130306,
+                    "Wind Speed",
+                    "m/s",
+                    valid,
+                ),
             )
 
 
@@ -492,43 +502,15 @@ def _apply_mwv(
 # fetch helpers
 # ---------------------------------------------------------------------------
 
+
 def fetch_latest(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """Return all rows from the *latest* table, ordered by device."""
     return [
-        dict(r) for r in conn.execute(
+        dict(r)
+        for r in conn.execute(
             "SELECT device_id, sentence, field, value, received_at FROM latest ORDER BY device_id"
         ).fetchall()
     ]
-
-
-def fetch_positions(conn: sqlite3.Connection, device_id: int | None = None,
-                    since: float | None = None, until: float | None = None,
-                    limit: int = 0) -> list[dict[str, Any]]:
-    """Return position rows, optionally filtered."""
-    clauses: list[str] = []
-    params: list[Any] = []
-    if device_id is not None:
-        clauses.append("device_id = ?")
-        params.append(device_id)
-    if since is not None:
-        clauses.append("received_at >= ?")
-        params.append(since)
-    if until is not None:
-        clauses.append("received_at <= ?")
-        params.append(until)
-    where = " AND ".join(clauses) if clauses else "1=1"
-    sql = "SELECT * FROM positions WHERE " + where + " ORDER BY received_at"
-    if limit > 0:
-        sql += " LIMIT ?"
-        params.append(limit)
-    return [dict(r) for r in conn.execute(sql, params).fetchall()]
-
-
-def fetch_devices(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """Return all enabled device records."""
-    return [dict(r) for r in conn.execute(
-        "SELECT id, name FROM devices WHERE enabled = 1 ORDER BY name"
-    ).fetchall()]
 
 
 # ---------------------------------------------------------------------------
@@ -559,7 +541,9 @@ def _timeout_for(ctx: str) -> float:
     return _DEFAULT_TIMEOUT_S
 
 
-def _leaf(ctx: str, value: Any, received_at: float, source_label: str, mapping: dict[str, Any]) -> dict[str, Any]:
+def _leaf(
+    ctx: str, value: Any, received_at: float, source_label: str, mapping: dict[str, Any]
+) -> dict[str, Any]:
     return {
         "value": value,
         "$source": source_label,
@@ -590,7 +574,7 @@ def _derived_headings(hdg: dict[str, dict[str, Any]]) -> list[tuple[str, float, 
     if deviation is None or deviation_deg is None:
         return derived
     magnetic = (compass + deviation_deg) % 360.0
-    magnetic_at = max(heading["received_at"], deviation["received_at"])
+    magnetic_at = min(heading["received_at"], deviation["received_at"])
     derived.append(("headingMagnetic", math.radians(magnetic), magnetic_at, _HEADING_MAGNETIC))
 
     variation = hdg.get("variation")
@@ -598,7 +582,9 @@ def _derived_headings(hdg: dict[str, dict[str, Any]]) -> list[tuple[str, float, 
     if variation is None or variation_deg is None:
         return derived
     true = (magnetic + variation_deg) % 360.0
-    derived.append(("headingTrue", math.radians(true), max(magnetic_at, variation["received_at"]), _HEADING_TRUE))
+    derived.append(
+        ("headingTrue", math.radians(true), min(magnetic_at, variation["received_at"]), _HEADING_TRUE)
+    )
     return derived
 
 
@@ -608,6 +594,8 @@ def build_vessel(
     latest: list[dict[str, Any]],
     position: dict[str, Any] | None,
     now: float | None = None,
+    expiry=None,
+    diagnostics=False,
 ) -> dict[str, Any]:
     """Build a Signal K vessel resource tree for one device.
 
@@ -620,7 +608,7 @@ def build_vessel(
     latest
         Rows from the *latest* table for this device.
     position
-        A single dict from the *positions* table, or *None*.
+        A validated live fix or None.
     now
         Reference time in epoch seconds for staleness checks.  Defaults to the
         current time.
@@ -630,14 +618,23 @@ def build_vessel(
     A Signal K ``navigation`` subtree.
     """
     now = time.time() if now is None else now
+    expiry = expiry or _timeout_for
     navigation: dict[str, Any] = {}
     source_label = f"nmealog.{device_name}"
 
-    # --- position from the latest fix in the positions table ---
-    if position is not None and now - position["received_at"] <= _timeout_for("position"):
+    # --- position from the latest validated live fix ---
+    if position is not None and now - position["received_at"] <= expiry("position"):
         navigation["position"] = _build_position_node(
-            position["latitude"], position["longitude"],
-            device_name, position["received_at"],
+            position["latitude"],
+            position["longitude"],
+            device_name,
+            position["received_at"],
+        )
+
+        navigation["position"].update(
+            received_at=position["received_at"],
+            sentence=dict(position).get("source"),
+            valid=bool(dict(position).get("valid", True)),
         )
 
     # A sentence's own status fields (RMC status, ROT status, ...) decide whether
@@ -655,20 +652,30 @@ def build_vessel(
         mapping = _FIELD_MAP.get((row["sentence"], row["field"]))
         if mapping is None:
             continue
-        if row["sentence"] not in valid_sentences and not mapping.get("keep_invalid"):
+        valid = row["sentence"] in valid_sentences or bool(mapping.get("keep_invalid"))
+        if not diagnostics and not valid:
             continue
         try:
             converted = mapping["converter"](row["value"])
         except (ValueError, TypeError):
             continue
-        candidates.append((mapping["ctx"], converted, row["received_at"], mapping))
+        if isinstance(converted, float) and not math.isfinite(converted):
+            continue
+        candidates.append(
+            (
+                mapping["ctx"],
+                converted,
+                row["received_at"],
+                dict(mapping, sentence=row["sentence"], valid=valid),
+            )
+        )
     if "HDG" in valid_sentences:
         hdg = {row["field"]: row for row in device_rows if row["sentence"] == "HDG"}
         candidates.extend(_derived_headings(hdg))
 
     best: dict[str, tuple[Any, float, dict[str, Any]]] = {}
     for ctx, value, received_at, mapping in candidates:
-        if now - received_at > _timeout_for(ctx):
+        if now - received_at > expiry(ctx):
             continue
         if ctx not in best or received_at >= best[ctx][1]:
             best[ctx] = (value, received_at, mapping)
@@ -678,119 +685,200 @@ def build_vessel(
         for part in ctx.split("."):
             node = node.setdefault(part, {})
         node.update(_leaf(ctx, value, received_at, source_label, mapping))
+        node.update(
+            received_at=received_at, sentence=mapping.get("sentence", "HDG"), valid=mapping.get("valid", True)
+        )
 
-    _apply_mwv(navigation, latest, device_id, source_label, now)
+    _apply_mwv(navigation, latest, device_id, source_label, now, expiry, diagnostics)
 
     return navigation
 
 
-def build_vessel_for_device(conn: sqlite3.Connection, device_id: int) -> dict[str, Any] | None:
-    """Build the Signal K navigation tree for a single enabled device.
-
-    This avoids building the full tree for every vessel when only one is
-    requested.  Returns *None* when the device does not exist or is disabled.
-    """
-    dev = conn.execute(
-        "SELECT id, name FROM devices WHERE id = ? AND enabled = 1", (device_id,)
-    ).fetchone()
-    if dev is None:
-        return None
-    latest = [dict(r) for r in conn.execute(
-        "SELECT device_id, sentence, field, value, received_at FROM latest "
-        "WHERE device_id = ? ORDER BY device_id", (device_id,)).fetchall()]
-    pos = conn.execute(
-        "SELECT * FROM positions WHERE device_id = ? ORDER BY received_at DESC LIMIT 1",
-        (device_id,),
-    ).fetchone()
-    return build_vessel(device_id, dev["name"], latest, dict(pos) if pos is not None else None)
+def group(path):
+    if path.startswith("environment."):
+        return path.split(".")[1] if path.split(".")[1] in ("wind", "depth") else "environment"
+    if path.startswith(("heading", "magnetic", "rateOfTurn")):
+        return "heading"
+    if path.startswith(("speed", "course")):
+        return "motion"
+    return "position"
 
 
-def self_device(conn: sqlite3.Connection) -> int | None:
-    """Return the device id that Signal K treats as *self*.
-
-    The vessel with the most recent position fix; failing that, the first
-    device that has reported any live values.
-    """
-    row = conn.execute("SELECT device_id FROM positions ORDER BY received_at DESC LIMIT 1").fetchone()
-    if row is not None:
-        return row[0]
-    row = conn.execute("SELECT device_id FROM latest LIMIT 1").fetchone()
-    return row[0] if row is not None else None
+def leaves(tree, prefix=""):
+    for key, node in tree.items():
+        path = prefix + key
+        if isinstance(node, dict):
+            if "value" in node:
+                yield path, node
+            else:
+                yield from leaves(node, path + ".")
 
 
-def build_full_tree(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Build the full Signal K response with all vessels.
-
-    Returns a dict suitable for JSON serialization:
-    ``{"version": ..., "self": ..., "vessels": {..., "self": {...}}}``
-    """
-    devices = fetch_devices(conn)
-    all_latest = fetch_latest(conn)
-    vessels: dict[str, dict[str, Any]] = {}
-    self_vessel_id: str | None = None
-
-    for dev in devices:
-        did = dev["id"]
-        name = dev["name"]
-        dev_latest = [r for r in all_latest if r["device_id"] == did]
-        # Get the most recent position for this device
-        pos = conn.execute(
-            "SELECT * FROM positions WHERE device_id = ? ORDER BY received_at DESC LIMIT 1",
-            (did,),
-        ).fetchone()
-        pos_dict = dict(pos) if pos else None
-
-        vessel_id = f"urn:mrn:signalk:uuid:nmealog-{did}"
-        nav = build_vessel(did, name, dev_latest, pos_dict)
-        if nav:
-            vessels[vessel_id] = {"navigation": nav}
-            if self_vessel_id is None:
-                self_vessel_id = vessel_id  # first device with data is "self"
-
-    # Always include the self alias, pointing to the first vessel
-    if self_vessel_id is None and devices:
-        # No data yet, but we have devices
-        pass
-
-    # Build the response
-    result: dict[str, Any] = {
-        "version": SIGNALK_VERSION,
-        "self": self_vessel_id or SELF_URN,
-    }
-
-    if vessels:
-        result["vessels"] = vessels
-        # If self is set, also include an alias under "self" key
-        if self_vessel_id and self_vessel_id in vessels:
-            result["vessels"]["self"] = vessels[self_vessel_id]
-
+def instruments(db, s, now, *, include_stale=False):
+    """Use one freshness decision for REST, the dashboard and the sampler."""
+    grouped = {}
+    for row in fetch_latest(db):
+        grouped.setdefault(row["device_id"], []).append(row)
+    result = {}
+    for d in db.execute(
+        "SELECT d.id,d.enabled,st.state,st.connected_at FROM devices d LEFT JOIN device_status st ON d.id=st.device_id"
+    ):
+        did = d["id"]
+        connected = d["enabled"] and d["state"] == "connected"
+        if not connected and not include_stale:
+            continue
+        start = d["connected_at"] or 0
+        rows = grouped.get(did, [])
+        fix = db.execute("SELECT * FROM fixes WHERE device_id=?", (did,)).fetchone()
+        nodes = {}
+        if include_stale:
+            diagnostics = build_vessel(
+                did, str(did), rows, fix, now, lambda _: float("inf"), diagnostics=True
+            )
+            nodes.update(leaves(diagnostics))
+        live_nodes = {}
+        if connected:
+            # A fresh alternative always wins over a stale or invalid candidate.
+            live = build_vessel(
+                did,
+                str(did),
+                [r for r in rows if r["received_at"] >= start],
+                fix if fix and fix["valid"] and fix["received_at"] >= start else None,
+                now,
+                lambda path: s["timeout_" + group(path)],
+            )
+            live_nodes = dict(leaves(live))
+            nodes.update(live_nodes)
+        result[did] = {}
+        for path, node in nodes.items():
+            expires = node["received_at"] + s["timeout_" + group(path)]
+            if not node["valid"]:
+                reason = "invalid"
+            elif not d["enabled"]:
+                reason = "disabled"
+            elif not connected:
+                reason = "disconnected"
+            elif node["received_at"] < start:
+                reason = "previousConnection"
+            elif node["received_at"] > now:
+                reason = "clockSkew"
+            elif now >= expires:
+                reason = "expired"
+            elif path not in live_nodes:
+                reason = "invalid"
+            else:
+                reason = None
+            fresh = reason is None
+            node["reason"] = reason
+            if include_stale or fresh:
+                node.update(fresh=fresh, expires_at=expires)
+                result[did][path] = node
     return result
 
 
-def build_tree_for_path(conn: sqlite3.Connection, path: str) -> dict[str, Any] | None:
-    """Resolve a Signal K path relative to ``/signalk/v1/api/vessels/self/``.
+def choose(candidates, priority, previous, now):
+    """Select a fresh device immediately on loss, but delay automatic failback."""
+    manual = priority.startswith("!")
+    order = [int(i) for i in priority.lstrip("!").split(",") if i]
+    if not manual:
+        order += sorted(set(candidates) - set(order))
+    since = {str(i): previous.get("since", {}).get(str(i), now) for i in order if i in candidates}
+    active = previous.get("id")
+    available = [i for i in order if i in candidates]
+    chosen = next(
+        (i for i in available if active not in available or i == active or now - since[str(i)] >= 30), None
+    )
+    return {"id": chosen, "since": since}
 
-    Returns the subtree at *path*, or *None* if nothing is available.
-    """
-    full = build_full_tree(conn)
-    if "vessels" not in full:
-        return None
-    self_key = full.get("self")
-    if self_key and self_key in full.get("vessels", {}):
-        target = full["vessels"][self_key]
-    elif "self" in full.get("vessels", {}):
-        target = full["vessels"]["self"]
-    else:
-        return None
 
-    if not path:
-        return target
-    parts = path.strip("/").split("/")
-    current = target
-    for part in parts:
-        if not isinstance(current, dict):
-            return None
-        current = current.get(part)
-        if current is None:
-            return None
-    return current
+def select_sources(db, s, now, data, *, commit=False):
+    """Apply the same per-reading priorities to both vessel APIs and monitoring."""
+    previous = json.loads(get_meta(db, "selection", "{}"))
+    state = {}
+    paths = set().union(*(set(values) for values in data.values()))
+    for path in sorted(paths, key=lambda p: (p != "position", p)):
+        options = {did: nodes[path] for did, nodes in data.items() if path in nodes}
+        priority = s["priority_" + group(path)]
+        # Keep GNSS diagnostics aligned with the actual receiver during failback.
+        if path.startswith("gnss.") and state.get("position", {}).get("id") in options:
+            priority = "!" + str(state["position"]["id"])
+        prior = previous.get(path, {})
+        if prior.get("priority") != priority:
+            prior = {}
+        state[path] = choose(options, priority, prior, now)
+        state[path]["priority"] = priority
+        state[path]["fallback"] = bool(
+            priority and not priority.startswith("!") and state[path]["id"] != int(priority.split(",")[0])
+        )
+    if commit and state != previous:
+        set_meta(db, "selection_at", str(now))
+        set_meta(db, "selection", json.dumps(state))
+    return state
+
+
+def model(db, s, now, *, commit=False):
+    urn = "urn:mrn:signalk:uuid:" + get_meta(db, "vessel_uuid")
+    vessel = {"uuid": urn}
+    for key in ("name", "mmsi"):
+        if s["vessel_" + key]:
+            vessel[key] = s["vessel_" + key]
+    if s["vessel_imo"]:
+        vessel["registrations"] = {"imo": "IMO " + s["vessel_imo"]}
+    if s["vessel_callsign"]:
+        vessel["communication"] = {"callsignVhf": s["vessel_callsign"]}
+    for key in ("length", "beam"):
+        if s["vessel_" + key]:
+            v = float(s["vessel_" + key])
+            stamp = db.execute("SELECT updated_at FROM settings WHERE key=?", ("vessel_" + key,)).fetchone()[
+                0
+            ]
+            vessel.setdefault("design", {})[key] = {
+                "timestamp": iso_time(stamp),
+                "$source": "nmealog.config",
+                "value": {"overall": v} if key == "length" else v,
+            }
+    data = instruments(db, s, now)
+    state = select_sources(db, s, now, data, commit=commit)
+    for path in state:
+        options = {did: nodes[path] for did, nodes in data.items() if path in nodes}
+        selected = state[path]["id"]
+        if selected is None:
+            continue
+        node = options[selected]
+        meta = {"description": node["description"]}
+        if node.get("units"):
+            meta["units"] = node["units"]
+        out = {k: node[k] for k in ("value", "timestamp", "$source")}
+        out["meta"] = meta
+        if len(options) > 1:
+            out["values"] = {
+                n["$source"]: {"value": n["value"], "timestamp": n["timestamp"]} for n in options.values()
+            }
+        _set_path(vessel, path if path.startswith("environment.") else "navigation." + path, out)
+    sources = {
+        str(r[0]): {"label": r[1], "type": "NMEA0183"}
+        for r in db.execute("SELECT id,name FROM devices WHERE enabled")
+    }
+    sources["config"] = {"label": "Vessel settings"}
+    return (
+        {
+            "version": SIGNALK_VERSION,
+            "self": "vessels." + urn,
+            "vessels": {urn: vessel},
+            "sources": {"nmealog": sources},
+        },
+        state,
+        data,
+    )
+
+
+def units_for(path):
+    """Recover the SI unit of samples recorded before metadata was saved."""
+    for mapping in _FIELD_MAP.values():
+        if mapping["ctx"] == path:
+            return mapping["units"]
+    if path.startswith(("heading", "magnetic", "environment.wind.angle")):
+        return "rad"
+    if path.startswith("environment.wind.speed"):
+        return "m/s"
+    return None

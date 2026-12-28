@@ -1,4 +1,5 @@
 """Command line entry point: python -m nmealog <command>."""
+
 from __future__ import annotations
 
 import argparse
@@ -42,7 +43,13 @@ def cmd_simulate(args) -> int:
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
-    serve(listener, Simulator(seed=args.seed), rate=args.rate, stop=stop, drop_after=args.drop_after)
+    serve(
+        listener,
+        Simulator(seed=args.seed, no_fix_for=args.no_fix_for, no_fix_every=args.no_fix_every),
+        rate=args.rate,
+        stop=stop,
+        drop_after=args.drop_after,
+    )
     listener.close()
     return 0
 
@@ -108,8 +115,16 @@ def main(argv: list[str] | None = None) -> int:
     sim.add_argument("--port", type=int, default=4001)
     sim.add_argument("--rate", type=float, default=1.0, help="simulated seconds per second")
     sim.add_argument("--seed", type=int, default=None)
-    sim.add_argument("--drop-after", type=float, default=0.0,
-                     help="disconnect each client after N seconds (tests reconnects)")
+    sim.add_argument("--no-fix-for", type=int, default=30, help="Seconds without valid fixes per outage")
+    sim.add_argument(
+        "--no-fix-every", type=int, default=900, help="Simulated seconds between outages, 0 to disable"
+    )
+    sim.add_argument(
+        "--drop-after",
+        type=float,
+        default=0.0,
+        help="disconnect each client after N seconds (tests reconnects)",
+    )
 
     sub.add_parser("hash-password", help="print a password hash for NMEALOG_PASSWORD_HASH")
     sub.add_parser("init-db", help="create the database if it does not exist")

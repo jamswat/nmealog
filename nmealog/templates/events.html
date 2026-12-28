@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Events</h1>
+<form><input name="q" placeholder="Device, severity or message" value="{{ request.args.q }}"><button>Search</button></form>
+<form method="post" action="{{ url_for('test_delivery') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Test webhook</button> {{ delivery }}</form>
+<p>Latest 500 matches</p>
+<table><tr><th>Time</th><th>Device</th><th>Severity</th><th>Event</th><th>Details</th></tr>
+{% for r in rows %}<tr><td>{{ r.received_at|ts }}</td><td>{{ r.name or r.device_id or 'System' }}</td><td>{{ r.severity }}</td><td>{{ r.category }}</td><td>{{ r.detail }}</td></tr>{% endfor %}</table>
+{% endblock %}

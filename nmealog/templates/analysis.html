@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Analysis</h1>
+<form method="get">
+  <div class="row">
+    <label for="device">Device</label>
+    <select id="device" name="device">
+      <option value="">All</option>
+      {% for d in devices %}<option value="{{ d.id }}"{% if args.device == d.id|string %} selected{% endif %}>{{ d.name }}</option>{% endfor %}
+    </select>
+  </div>
+  <div class="row"><label for="start">From (local date)</label><input type="date" id="start" name="start" value="{{ args.start or '' }}"></div>
+  <div class="row"><label for="end">To (local date)</label><input type="date" id="end" name="end" value="{{ args.end or '' }}"></div>
+  <div class="row"><label for="from_time">Start time (local)</label><input id="from_time" type="time" name="from_time" value="{{ args.from_time }}"></div>
+  <div class="row"><label for="to_time">End time (exclusive)</label><input id="to_time" type="time" name="to_time" value="{{ args.to_time }}"></div>
+  <div class="row"><button type="submit">Show</button>
+    <a class="button" href="{{ url_for('export') }}?table=positions&amp;{{ export_query }}">Export CSV</a>
+    <a class="button" href="{{ url_for('export_gpx') }}?{{ export_query }}">Export GPX</a>
+    <a class="button" href="{{ url_for('map_page') }}?{{ export_query }}">Show on map</a></div>
+</form>
+<p class="muted">Statistics use recorded intervals only. Gaps longer than three sample intervals are excluded. Availability and errors use instrument samples.</p>
+{% for name,r in results.items() %}
+<h2>{{ name }}</h2>
+<div class="readings">
+{% for label,value in [('Distance', '%.2f nm'|format(r.distance)),('Mean speed','%.2f kn'|format(r.weighted/(r.underway+r.stationary)) if r.underway+r.stationary else '—'),('Maximum','%.2f kn'|format(r.maximum)),('Underway','%.1f min'|format(r.underway/60)),('Stationary','%.1f min'|format(r.stationary/60)),('Track gaps',r.gaps),('Disconnects',r.disconnects),('Offline','%.1f min'|format(r.down/60)),('Connected','%.1f%%'|format(100*r.connected/r.total) if r.total else '—'),('Valid fix','%.1f%%'|format(100*r.fix/r.total) if r.total else '—'),('Bad sentences','%.2f%%'|format(100*r.bad/(r.good+r.bad)) if r.good+r.bad else '—')] %}
+<div>{{ label }}<strong>{{ value }}</strong></div>
+{% endfor %}</div>
+{% else %}<p>No recordings in this range.</p>{% endfor %}
+<div class="graphs">
+{% for label,points in series.items() %}
+<figure><figcaption>{{ label }}</figcaption><canvas width="640" height="180" data-series='{{ points|tojson }}'></canvas></figure>
+{% endfor %}</div>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static',filename='analysis.js') }}"></script>{% endblock %}

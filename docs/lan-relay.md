@@ -37,3 +37,9 @@ enable=true
 ```
 
 then `sudo systemctl restart geoclue` and run `/usr/libexec/geoclue-2.0/demos/where-am-i`.
+
+## Automatic GPS and Signal K
+
+Select **Follow selected GPS** to relay the active receiver's valid sentences. The fixed source remains available when this option is off. During a loss of all eligible sources the automatic relay has no data to send.
+
+Signal K advertisement is separate from the TCP relay. Enable the API, select trusted IPv4 networks, configure the public origin and turn on Signal K advertisement. Compose binds web traffic to loopback by default. Configure a reachable reverse proxy first. For HTTPS configure the proxy to redirect HTTP requests to HTTPS. The collector advertises the reachable address using DNS-SD. Enable this only when nmealog should identify the local vessel as the primary identity provider. Verify with `avahi-browse -rt _signalk-http._tcp` and fetch `/signalk` from a LAN client.

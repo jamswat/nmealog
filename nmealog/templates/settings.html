@@ -6,6 +6,27 @@
   <input type="hidden" name="csrf" value="{{ csrf }}">
   {% for group, items in groups.items() %}
     <h2>{{ group }}</h2>
+    {% if group == 'API access' %}
+    <p>Enable each feed you want to share. Leave its networks blank to inherit the global list. A feed with its own list requires a match on both lists.</p>
+    <p class="help">Native paths start with /api/v1/. Device details include network addresses. Raw sentences and events may include sensitive information.</p>
+    <div class="scroll-table">
+    <table>
+      <thead><tr><th>Enabled</th><th>Feed and endpoints</th><th>Additional IPv4 restriction</th></tr></thead>
+      <tbody>
+      {% for pair in items|batch(2) %}
+        {% set toggle, enabled = pair[0] %}
+        {% set networks, restriction = pair[1] %}
+        <tr>
+          <td><input type="checkbox" id="{{ toggle.key }}" name="{{ toggle.key }}"{% if enabled %} checked{% endif %}></td>
+          <td><label for="{{ toggle.key }}">{{ toggle.label }}</label><br><small>{{ toggle.help }}</small></td>
+          <td><input type="text" name="{{ networks.key }}" aria-label="{{ networks.label }}" value="{{ restriction }}" placeholder="Inherit global list" maxlength="512">
+          {% if errors.get(networks.key) %}<span class="field-error">{{ errors[networks.key] }}</span>{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    {% else %}
     {% for setting, value in items %}
       <div class="row">
         {% if setting.kind == 'bool' %}
@@ -23,12 +44,13 @@
           <span class="muted">{{ setting.unit }}</span>
         {% else %}
           <label for="{{ setting.key }}">{{ setting.label }}</label>
-          <input type="text" id="{{ setting.key }}" name="{{ setting.key }}" value="{{ value }}" maxlength="64">
+          <input type="text" id="{{ setting.key }}" name="{{ setting.key }}" value="{{ value }}" maxlength="512">
         {% endif %}
       </div>
       {% if setting.help %}<span class="help">{{ setting.help }}</span>{% endif %}
       {% if errors.get(setting.key) %}<span class="field-error">{{ errors[setting.key] }}</span>{% endif %}
     {% endfor %}
+    {% endif %}
   {% endfor %}
   <div class="row" style="margin-top:1em"><button type="submit">Save settings</button></div>
 </form>

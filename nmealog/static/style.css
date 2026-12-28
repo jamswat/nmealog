@@ -70,3 +70,10 @@ details summary { cursor: pointer; padding: 0.2em 0; }
 .actions form { display: inline-block; margin: 0 0.4em 0.4em 0; }
 .stats td:first-child { width: 16em; color: var(--muted); }
 #map { height: 65vh; min-height: 360px; border: 1px solid var(--line); margin-top: 0.5em; }
+
+.readings,.graphs {display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));margin:1rem 0}
+.readings>div,.graphs figure {margin:0;border:1px solid #d5e0e5;border-top:3px solid #13777c;padding:1rem;background:#f6fafb;color:#25475b;border-radius:5px;overflow-wrap:anywhere}
+.readings strong {display:block;font-size:1.45rem;font-variant-numeric:tabular-nums;margin:5px 0;color:#09354a}
+.graphs {grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr))}
+.graphs canvas {width:100%;margin-top:1rem}
+.scroll-table {overflow:auto}

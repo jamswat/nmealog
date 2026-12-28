@@ -6,6 +6,8 @@ services:
     # Host networking: the LAN relay must bind the host's port and send mDNS on the host's LAN.
     # It also lets the collector reach the terminal servers without NAT.
     network_mode: host
+    environment:
+      NMEALOG_WEBHOOK_TOKEN: "${NMEALOG_WEBHOOK_TOKEN:-}"
     volumes:
       - nmealog-data:/data
     restart: unless-stopped
@@ -27,13 +29,15 @@ services:
     depends_on:
       - collector
     environment:
+      NMEALOG_WEBHOOK_TOKEN: "${NMEALOG_WEBHOOK_TOKEN:-}"
       # Optional: set these to skip the first-run web-based setup
       NMEALOG_PASSWORD_HASH: "${NMEALOG_PASSWORD_HASH:-}"
       NMEALOG_USER: "${NMEALOG_USER:-}"
       NMEALOG_SECURE_COOKIES: "${NMEALOG_SECURE_COOKIES:-0}"
-      NMEALOG_TRUST_PROXY: "1"  # nginx sets X-Forwarded-* headers
+      NMEALOG_TRUST_PROXY: "${NMEALOG_TRUST_PROXY:-1}"  # nginx sets X-Forwarded-* headers
     volumes:
       - nmealog-data:/data
+      - ${NMEALOG_MAP_DIR:-./maps}:/data/maps:ro
     ports:
       # Only nginx on this host should reach the web UI.
       - "127.0.0.1:${NMEALOG_WEB_PORT:-8090}:8000"
@@ -55,8 +59,8 @@ services:
     profiles: ["sim"]
     command: ["python", "-m", "nmealog", "simulate", "--port", "4001", "--rate", "1"]
     restart: unless-stopped
-    expose:
-      - "4001"
+    ports:
+      - "127.0.0.1:4001:4001"
 
 volumes:
   nmealog-data:

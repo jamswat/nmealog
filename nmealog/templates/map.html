@@ -18,8 +18,8 @@
   <div class="row"><button type="submit">Show</button></div>
 </form>
 <p id="map-status" class="muted small">Loading positions...</p>
-<div id="map" role="region" aria-label="Map of recorded positions"></div>
-<p class="small muted">Map data &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors. Tiles load from tile.openstreetmap.org, so the browser needs internet access for the background map.</p>
+<div id="map" data-min="{{ limits[0] }}" data-max="{{ limits[1] }}" data-gap="{{ 3*s.position_interval_s }}" data-mode="{{ s.map_mode }}" data-tiles="{{ s.tiles }}" role="region" aria-label="Map of recorded positions"></div>
+{% if s.map_mode=="osm" %}<p class="small muted">Map data &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors. Tiles load from tile.openstreetmap.org, so the browser needs internet access for the background map.</p>{% endif %}
 {% endblock %}
 {% block scripts %}
 <script src="{{ url_for('static', filename='leaflet.js') }}"></script>

@@ -1,7 +1,9 @@
 """Web management interface. Server-rendered, no JavaScript build step."""
+
 from __future__ import annotations
 
 import csv
+import hashlib
 import hmac
 import io
 import ipaddress
@@ -13,6 +15,8 @@ import secrets
 import shutil
 import socket
 import sqlite3
+import tempfile
+import threading
 import time
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
@@ -43,18 +47,22 @@ from flask import (
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import __version__, maintenance
+from . import __version__, api, maintenance
 from . import settings as app_settings
 from . import signalk as signalk_module
 from .config import Config, load_config
 from .db import connect, get_meta, init_db, log_action, set_meta
 from .settings import ValidationError
 
-RESTORE_MAX_BYTES = 512 * 1024 * 1024
+RESTORE_MAX_BYTES = 2048 * 1024 * 1024
 EXPORT_LIMIT = 1_000_000
-HOSTNAME = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+HOSTNAME = re.compile(
+    r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
 NAV = (
-    ("status", "Status"),
+    ("status", "Dashboard"),
+    ("analysis", "Analysis"),
+    ("events", "Events"),
     ("track", "Track"),
     ("map_page", "Map"),
     ("sentences", "Sentences"),
@@ -131,39 +139,34 @@ def create_app(cfg: Config | None = None) -> Flask:
 
     @app.before_request
     def _api_ip_check():
-        """Enforce IP-subnet access controls for API paths.
-
-        When *api_enabled* is False, API paths return 404.
-        When *api_allowed_subnets* is set, the client IP must match.
-        """
-        if not request.path.startswith(("/signalk/v1/", "/api/v1/")):
+        sk = request.path == "/signalk" or request.path.startswith("/signalk/")
+        if not sk and not request.path.startswith("/api/v1/"):
             return None
 
+        # Read policy, status and observations from a single SQLite snapshot.
+        get_db().execute("BEGIN")
         s = settings()
-        if not s.get("api_enabled", False):
-            return Response(
-                json.dumps({"error": "API disabled"}),
-                404, mimetype="application/json",
+        rule = request.url_rule.rule if request.url_rule else None
+        group = "signalk" if sk else api.ROUTE_GROUP.get(rule)
+        if rule == api.PREFIX + "/":
+            group = "index"
+        status = api.access_status(s, group, _real_ip()) if group else 404
+        if status != 200:
+            return _json_response(
+                {
+                    "error": "API disabled or unknown endpoint"
+                    if status == 404
+                    else "Access denied from this IP"
+                },
+                status,
             )
 
-        allowed = s.get("api_allowed_subnets", "").strip()
-        if not allowed:
-            return None  # unrestricted
-
-        client_ip = _real_ip()
-        try:
-            addr = ipaddress.IPv4Address(client_ip)
-            subnets = [ipaddress.IPv4Network(sub.strip())
-                       for sub in allowed.split(",") if sub.strip()]
-            if any(addr in net for net in subnets):
-                return None
-        except (ValueError, ipaddress.AddressValueError):
-            pass
-
-        return Response(
-            json.dumps({"error": "Access denied from this IP"}),
-            403, mimetype="application/json",
-        )
+    @app.after_request
+    def _api_cache_policy(response):
+        if request.path == "/signalk" or request.path.startswith(("/signalk/", "/api/v1/")):
+            response.cache_control.private = True
+            response.cache_control.no_cache = True
+        return response
 
     # --- auth -------------------------------------------------------------
 
@@ -171,7 +174,7 @@ def create_app(cfg: Config | None = None) -> Flask:
     def _authenticate():
         if request.endpoint in ("health", "static", "setup"):
             return None
-        if request.path.startswith(("/signalk/v1/", "/api/v1/")):
+        if request.path == "/signalk" or request.path.startswith(("/signalk/", "/api/v1/")):
             return None  # API uses IP-based access control
         if cfg.allow_no_auth:
             return None
@@ -195,8 +198,9 @@ def create_app(cfg: Config | None = None) -> Flask:
         _LOGIN_ATTEMPTS[client_ip] = [t for t in attempts if now - t < _LOGIN_LOCKOUT_S]
         if len(_LOGIN_ATTEMPTS[client_ip]) >= _LOGIN_MAX_ATTEMPTS:
             log.warning("rate-limited login attempt from %s", client_ip)
-            return Response("Too many failed attempts. Try again later.", 429,
-                            {"Retry-After": str(_LOGIN_LOCKOUT_S)})
+            return Response(
+                "Too many failed attempts. Try again later.", 429, {"Retry-After": str(_LOGIN_LOCKOUT_S)}
+            )
 
         auth = request.authorization
         ok = False
@@ -206,10 +210,14 @@ def create_app(cfg: Config | None = None) -> Flask:
             ok = user_ok and pass_ok
         if not ok:
             _LOGIN_ATTEMPTS[client_ip].append(now)
-            log.warning("failed login attempt from %s for user %s",
-                        client_ip, auth.username if auth else "(no auth header)")
-            return Response("Authentication required", 401,
-                            {"WWW-Authenticate": 'Basic realm="nmealog", charset="UTF-8"'})
+            log.warning(
+                "failed login attempt from %s for user %s",
+                client_ip,
+                auth.username if auth else "(no auth header)",
+            )
+            return Response(
+                "Authentication required", 401, {"WWW-Authenticate": 'Basic realm="nmealog", charset="UTF-8"'}
+            )
         # Successful login: clear attempts for this IP
         _LOGIN_ATTEMPTS.pop(client_ip, None)
         return None
@@ -297,6 +305,21 @@ def create_app(cfg: Config | None = None) -> Flask:
             clauses.append("sentences.sentence = ?")
             params.append(args["sentence"].upper()[:5])
         lo, hi = _day_bounds(args.get("start", ""), args.get("end", ""))
+        try:
+            if args.get("from_time") and args.get("start"):
+                lo = (
+                    datetime.strptime(args["start"] + " " + args["from_time"], "%Y-%m-%d %H:%M")
+                    .replace(tzinfo=_tz())
+                    .timestamp()
+                )
+            if args.get("to_time") and args.get("end"):
+                hi = (
+                    datetime.strptime(args["end"] + " " + args["to_time"], "%Y-%m-%d %H:%M")
+                    .replace(tzinfo=_tz())
+                    .timestamp()
+                )
+        except ValueError:
+            abort(400, "Invalid time")
         if lo is not None:
             clauses.append(f"{table}.received_at >= ?")
             params.append(lo)
@@ -346,8 +369,10 @@ def create_app(cfg: Config | None = None) -> Flask:
         for r in rows:
             item = dict(r)
             last_pos = db.execute(
-                "SELECT received_at, latitude, longitude, source FROM positions "
-                "WHERE device_id = ? ORDER BY received_at DESC LIMIT 1", (r["id"],)).fetchone()
+                "SELECT received_at, latitude, longitude, source FROM fixes "
+                "WHERE device_id = ? ORDER BY received_at DESC LIMIT 1",
+                (r["id"],),
+            ).fetchone()
             item["position"] = dict(last_pos) if last_pos else None
             item["fix"] = _fix_label(live[r["id"]])
             item["live"] = live[r["id"]]
@@ -362,7 +387,7 @@ def create_app(cfg: Config | None = None) -> Flask:
             warnings.append("The collector is not running or has not reported in over 60 s.")
         elif heartbeat.get("storage_error"):
             warnings.append(f"The collector cannot write to the database: {heartbeat['storage_error']}")
-        if s["relay_enabled"] and s["relay_device_id"] == 0:
+        if s["relay_enabled"] and not s["relay_auto"] and s["relay_device_id"] == 0:
             warnings.append("The LAN relay is enabled but has no source device, so it sends nothing.")
         if heartbeat and heartbeat.get("relay") and heartbeat["relay"].get("error"):
             warnings.append(f"LAN relay: {heartbeat['relay']['error']}")
@@ -370,20 +395,35 @@ def create_app(cfg: Config | None = None) -> Flask:
             warnings.append("Logging is paused. Live values update, but no history is being written.")
         for d in devices:
             if d["enabled"] and d["bytes_in"] and not d["sentences_ok"]:
-                warnings.append(f"{d['name']} has sent {d['bytes_in']} bytes but no valid NMEA sentence. "
-                                "It may be binary or at the wrong baud rate.")
-            if d["enabled"] and d["state"] == "connected" and d["last_seen"] \
-                    and now - d["last_seen"] > s["stale_after_s"]:
-                warnings.append(f"{d['name']} is connected but has been silent for {int(now - d['last_seen'])} s.")
-            if d["clock_offset_s"] is not None and abs(d["clock_offset_s"]) > 5 and d["gps_time"] \
-                    and now - d["gps_time"] < 300:
-                warnings.append(f"{d['name']}: the GPS clock differs from the server clock by "
-                                f"{d['clock_offset_s']:+.1f} s. Check time sync.")
+                warnings.append(
+                    f"{d['name']} has sent {d['bytes_in']} bytes but no valid NMEA sentence. "
+                    "It may be binary or at the wrong baud rate."
+                )
+            if (
+                d["enabled"]
+                and d["state"] == "connected"
+                and d["last_seen"]
+                and now - d["last_seen"] > s["stale_after_s"]
+            ):
+                warnings.append(
+                    f"{d['name']} is connected but has been silent for {int(now - d['last_seen'])} s."
+                )
+            if (
+                d["clock_offset_s"] is not None
+                and abs(d["clock_offset_s"]) > 5
+                and d["gps_time"]
+                and now - d["gps_time"] < 300
+            ):
+                warnings.append(
+                    f"{d['name']}: the GPS clock differs from the server clock by "
+                    f"{d['clock_offset_s']:+.1f} s. Check time sync."
+                )
         disk = shutil.disk_usage(cfg.data_dir)
         if disk.free < 1024**3:
             warnings.append(f"Low disk space: {disk.free / 1024**3:.1f} GB free.")
-        return render_template("status.html", title="Status", devices=devices,
-                               warnings=warnings, heartbeat=heartbeat, s=s)
+        return render_template(
+            "status.html", title="Status", devices=devices, warnings=warnings, heartbeat=heartbeat, s=s
+        )
 
     def _fix_label(sentences: dict[str, dict[str, tuple[str, float]]]) -> str:
         gga = sentences.get("GGA", {})
@@ -405,15 +445,45 @@ def create_app(cfg: Config | None = None) -> Flask:
         rows = db.execute(
             f"SELECT positions.*, devices.name AS device_name FROM positions "
             f"JOIN devices ON devices.id = positions.device_id WHERE {where} "
-            f"ORDER BY positions.received_at DESC LIMIT 1000", params).fetchall()
-        return render_template("track.html", title="Track", rows=rows, devices=_devices(),
-                               args=request.args, s=settings(), export_query=request.query_string.decode())
+            f"ORDER BY positions.received_at DESC LIMIT 1000",
+            params,
+        ).fetchall()
+        return render_template(
+            "track.html",
+            title="Track",
+            rows=rows,
+            devices=_devices(),
+            args=request.args,
+            s=settings(),
+            export_query=request.query_string.decode(),
+        )
 
     @app.get("/map")
     def map_page():
         s = settings()
-        return render_template("map.html", title="Map", devices=_devices(), args=request.args,
-                               s=s, export_query=request.query_string.decode())
+        limits = (0, 19)
+        if s["map_mode"] == "mbtiles":
+            from contextlib import closing
+
+            path = cfg.data_dir / "maps" / "map.mbtiles"
+            try:
+                with closing(
+                    sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+                ) as tiles:
+                    zooms = tiles.execute("SELECT min(zoom_level),max(zoom_level) FROM tiles").fetchone()
+                    if zooms and zooms[0] is not None:
+                        limits = zooms
+            except sqlite3.Error:
+                flash("Offline tiles unavailable. Recorded tracks remain available.", "error")
+        return render_template(
+            "map.html",
+            limits=limits,
+            title="Map",
+            devices=_devices(),
+            args=request.args,
+            s=s,
+            export_query=request.query_string.decode(),
+        )
 
     def _clamp_limit(raw: str | None, default: int, maximum: int) -> int:
         """Parse *raw* as a limit, clamp to [1, maximum], and return the value.
@@ -464,12 +534,21 @@ def create_app(cfg: Config | None = None) -> Flask:
             f"SELECT positions.received_at, positions.latitude, positions.longitude, positions.speed_kn, "
             f"positions.course_true, positions.source, devices.id AS device_id, devices.name AS device_name "
             f"FROM positions JOIN devices ON devices.id = positions.device_id WHERE {where} "
-            f"ORDER BY positions.received_at DESC LIMIT ?", (*params, limit)).fetchall()
-        points = [{
-            "t": r["received_at"], "lat": r["latitude"], "lon": r["longitude"],
-            "speed": r["speed_kn"], "course": r["course_true"], "source": r["source"],
-            "device": r["device_name"],
-        } for r in reversed(rows)]
+            f"ORDER BY positions.received_at DESC LIMIT ?",
+            (*params, limit),
+        ).fetchall()
+        points = [
+            {
+                "t": r["received_at"],
+                "lat": r["latitude"],
+                "lon": r["longitude"],
+                "speed": r["speed_kn"],
+                "course": r["course_true"],
+                "source": r["source"],
+                "device": r["device_name"],
+            }
+            for r in reversed(rows)
+        ]
         return {"tz": settings()["display_tz"], "points": points}
 
     @app.get("/sentences")
@@ -479,11 +558,20 @@ def create_app(cfg: Config | None = None) -> Flask:
         rows = db.execute(
             f"SELECT sentences.*, devices.name AS device_name FROM sentences "
             f"JOIN devices ON devices.id = sentences.device_id WHERE {where} "
-            f"ORDER BY sentences.received_at DESC LIMIT 300", params).fetchall()
+            f"ORDER BY sentences.received_at DESC LIMIT 300",
+            params,
+        ).fetchall()
         types = db.execute("SELECT DISTINCT sentence FROM latest ORDER BY sentence").fetchall()
-        return render_template("sentences.html", title="Sentences", rows=rows, devices=_devices(),
-                               types=[t[0] for t in types], args=request.args, s=settings(),
-                               export_query=request.query_string.decode())
+        return render_template(
+            "sentences.html",
+            title="Sentences",
+            rows=rows,
+            devices=_devices(),
+            types=[t[0] for t in types],
+            args=request.args,
+            s=settings(),
+            export_query=request.query_string.decode(),
+        )
 
     @app.get("/export")
     def export():
@@ -492,17 +580,33 @@ def create_app(cfg: Config | None = None) -> Flask:
             abort(400)
         where, params = _filters(request.args, table)
         if table == "positions":
-            cols = "positions.received_at, devices.name, positions.latitude, positions.longitude, " \
-                   "positions.source, positions.fix_quality, positions.speed_kn, positions.course_true, " \
-                   "positions.satellites, positions.hdop"
-            header = ["received_utc", "device", "latitude", "longitude", "source", "fix_quality",
-                      "speed_kn", "course_true", "satellites", "hdop"]
+            cols = (
+                "positions.received_at, devices.name, positions.latitude, positions.longitude, "
+                "positions.source, positions.fix_quality, positions.speed_kn, positions.course_true, "
+                "positions.satellites, positions.hdop"
+            )
+            header = [
+                "received_utc",
+                "device",
+                "latitude",
+                "longitude",
+                "source",
+                "fix_quality",
+                "speed_kn",
+                "course_true",
+                "satellites",
+                "hdop",
+            ]
         else:
-            cols = "sentences.received_at, devices.name, sentences.talker, sentences.sentence, " \
-                   "sentences.checksum_ok, sentences.fields, sentences.raw"
+            cols = (
+                "sentences.received_at, devices.name, sentences.talker, sentences.sentence, "
+                "sentences.checksum_ok, sentences.fields, sentences.raw"
+            )
             header = ["received_utc", "device", "talker", "sentence", "checksum_ok", "fields", "raw"]
-        sql = (f"SELECT {cols} FROM {table} JOIN devices ON devices.id = {table}.device_id "
-               f"WHERE {where} ORDER BY {table}.received_at LIMIT {EXPORT_LIMIT}")
+        sql = (
+            f"SELECT {cols} FROM {table} JOIN devices ON devices.id = {table}.device_id "
+            f"WHERE {where} ORDER BY {table}.received_at LIMIT {EXPORT_LIMIT}"
+        )
         cfg_path = cfg.db_path
 
         def generate():
@@ -523,8 +627,11 @@ def create_app(cfg: Config | None = None) -> Flask:
                 db.close()
 
         filename = f"nmealog-{table}-{datetime.now(UTC):%Y%m%d-%H%M%S}.csv"
-        return Response(generate(), mimetype="text/csv",
-                        headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+        return Response(
+            generate(),
+            mimetype="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
     # --- API: Signal K ---------------------------------------------------
 
@@ -532,7 +639,8 @@ def create_app(cfg: Config | None = None) -> Flask:
         return Response(
             json.dumps(data, default=str),
             status=status,
-            mimetype="application/vnd.signalk+json" if request.path.startswith("/signalk/")
+            mimetype="application/vnd.signalk+json"
+            if request.path.startswith("/signalk")
             else "application/json",
             headers=headers,
         )
@@ -570,7 +678,10 @@ def create_app(cfg: Config | None = None) -> Flask:
     def _latest_epoch(db) -> float | None:
         """Newest received_at across live values and positions (both MAX lookups are indexed)."""
         values = [
-            db.execute("SELECT MAX(received_at) FROM positions").fetchone()[0],
+            float(get_meta(db, "selection_at", "0")),
+            db.execute("SELECT MAX(received_at) FROM fixes").fetchone()[0],
+            db.execute("SELECT MAX(updated_at) FROM device_status").fetchone()[0],
+            db.execute("SELECT MAX(updated_at) FROM settings").fetchone()[0],
             db.execute("SELECT MAX(received_at) FROM latest").fetchone()[0],
         ]
         values = [v for v in values if v is not None]
@@ -581,84 +692,97 @@ def create_app(cfg: Config | None = None) -> Flask:
             return None
         return datetime.fromtimestamp(epoch, UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
-    @app.route("/signalk/v1/api/")
-    @app.route("/signalk/v1/api/<path:sk_path>")
-    def signalk_api(sk_path: str | None = None):
-        """Signal K REST API.
-
-        Serves a Signal K 1.0.0 resource tree with position and heading data
-        from all devices.  The *self* vessel is the device with the most
-        recent position fix.
-        """
-        if not sk_path or sk_path.strip("/") == "":
-            # API root
-            return _json_response({
-                "version": signalk_module.SIGNALK_VERSION,
-                "server": {
-                    "id": "nmealog",
-                    "version": __import__("nmealog").__version__,
-                },
+    @app.get("/signalk", strict_slashes=False)
+    def discovery():
+        origin = settings()["sk_url"] or request.url_root.rstrip("/")
+        return _json_response(
+            {
+                "server": {"id": "nmealog", "version": __import__("nmealog").__version__},
                 "endpoints": {
                     "v1": {
                         "version": signalk_module.SIGNALK_VERSION,
-                        "signalk-http": request.url_root.rstrip("/") + "/signalk/v1/api/",
+                        "signalk-http": origin + "/signalk/v1/api/",
                     }
                 },
-            })
+            }
+        )
 
-        parts = sk_path.strip("/").split("/")
+    def live_response(data, modified):
+        response = _json_response(data, headers=_cache_headers(modified))
+        response.set_etag(hashlib.sha256(response.data).hexdigest())
+        return response.make_conditional(request)
+
+    @app.get("/signalk/v1/api/", strict_slashes=False)
+    @app.get("/signalk/v1/api/<path:sk_path>")
+    def signalk_api(sk_path=""):
         db = get_db()
-        if parts[0] == "vessels":
-            if len(parts) == 1:
-                # Full vessel list
-                last_modified = _latest_epoch(db)
-                resp_304 = _not_modified(last_modified)
-                if resp_304 is not None:
-                    return resp_304
-                tree = signalk_module.build_full_tree(db)
-                return _json_response(tree, headers=_cache_headers(last_modified))
+        tree, _state, _data = signalk_module.model(db, settings(), time.time())
+        parts = sk_path.strip("/").split("/") if sk_path else []
+        if parts[:2] == ["vessels", "self"]:
+            parts[1] = tree["self"].split(".", 1)[1]
+        node = tree
+        for part in parts:
+            if not isinstance(node, dict) or part not in node:
+                return _json_response({"error": "Path not found"}, 404)
+            node = node[part]
+        return live_response(node, _live_epoch(db))
 
-            vessel_id = parts[1]
-            subpath = "/".join(parts[2:]) if len(parts) > 2 else ""
+    def _live_epoch(db):
+        now = time.time()
+        latest = _latest_epoch(db) or 0
+        for duration in {settings()["timeout_" + group] for group in app_settings.GROUPS}:
+            for table in ("latest", "fixes"):
+                expiry = db.execute(
+                    f"SELECT max(received_at)+? FROM {table} WHERE received_at<=?", (duration, now - duration)
+                ).fetchone()[0]
+                latest = max(latest, expiry or 0)
+        return latest or None
 
-            # Resolve the requested vessel without building the whole tree.
-            if vessel_id == "self":
-                did = signalk_module.self_device(db)
-            else:
-                prefix = "urn:mrn:signalk:uuid:nmealog-"
-                if not vessel_id.startswith(prefix):
-                    return _json_response({"error": "Vessel not found"}, 404)
-                try:
-                    did = int(vessel_id[len(prefix):])
-                except ValueError:
-                    return _json_response({"error": "Vessel not found"}, 404)
-            if did is None:
-                return _json_response({"error": "Vessel not found"}, 404)
+    @app.get("/api/dashboard")
+    def dashboard():
+        db = get_db()
+        tree, _state, _data = signalk_module.model(db, settings(), time.time())
+        return {
+            "fallback": [key.split(".")[-1] for key, v in _state.items() if v["fallback"] and v["id"]],
+            "vessel": next(iter(tree["vessels"].values())),
+            "sources": tree["sources"]["nmealog"],
+            "events": [dict(r) for r in db.execute("SELECT * FROM events ORDER BY id DESC LIMIT 5")],
+            "heartbeat": json.loads(get_meta(db, "collector_heartbeat", "null")),
+            "backup": float(get_meta(db, "last_backup_at", "0")),
+            "free": shutil.disk_usage(cfg.data_dir).free,
+        }
 
-            last_modified = _latest_epoch(db)
-            resp_304 = _not_modified(last_modified)
-            if resp_304 is not None:
-                return resp_304
+    @app.get("/events")
+    def events():
+        q = "%" + request.args.get("q", "") + "%"
+        db = get_db()
+        rows = db.execute(
+            "SELECT e.*,d.name FROM events e LEFT JOIN devices d ON d.id=e.device_id WHERE category LIKE ? OR detail LIKE ? OR severity LIKE ? OR name LIKE ? ORDER BY e.id DESC LIMIT 500",
+            (q, q, q, q),
+        )
+        return render_template(
+            "events.html", title="Events", rows=rows, delivery=get_meta(db, "delivery", "No deliveries")
+        )
 
-            navigation = signalk_module.build_vessel_for_device(db, did) or {}
-            if not navigation:
-                return _json_response({"error": "Vessel not found"}, 404)
-            target_vessel = {"navigation": navigation}
-            headers = _cache_headers(last_modified)
+    @app.post("/events/test")
+    def test_delivery():
+        from .monitoring import deliver
 
-            if not subpath:
-                return _json_response(target_vessel, headers=headers)
+        if settings()["webhook"]:
+            try:
+                deliver(
+                    settings()["webhook"], {"category": "test", "vessel": get_meta(get_db(), "vessel_uuid")}
+                )
+                flash("Test delivered", "ok")
+            except (OSError, ValueError, RuntimeError):
+                flash("Test delivery failed", "error")
+        else:
+            flash("Configure a webhook in Settings first", "error")
+        return redirect(url_for("events"))
 
-            current = target_vessel
-            for part in subpath.split("/"):
-                if not isinstance(current, dict):
-                    return _json_response({"error": "Path not found"}, 404)
-                current = current.get(part)
-                if current is None:
-                    return _json_response({"error": "Path not found"}, 404)
-            return _json_response(current, headers=headers)
+    from .reports import register
 
-        return _json_response({"error": "Not found"}, 404)
+    register(app, get_db, settings, _filters, _devices, cfg)
 
     # --- API: GeoJSON positions -------------------------------------------
 
@@ -677,12 +801,16 @@ def create_app(cfg: Config | None = None) -> Flask:
                        newest fix in each time slice per device (1–20000)
         """
         db = get_db()
+        api.check_args("since", "until", "limit", "device", "max_points", "format")
+        if request.args.get("format", "json") not in ("json", "geojson"):
+            abort(400, "Unknown format")
         where, params = _filters(request.args, "positions")
-        limit = _clamp_limit(request.args.get("limit"), 20000, 20000)
+        limit = _optional_positive(request.args.get("limit"), 20000) or 20000
         max_points = _optional_positive(request.args.get("max_points"), 20000)
 
         last_modified = db.execute(
-            f"SELECT MAX(positions.received_at) FROM positions WHERE {where}", params).fetchone()[0]
+            f"SELECT MAX(positions.received_at) FROM positions WHERE {where}", params
+        ).fetchone()[0]
         resp_304 = _not_modified(last_modified)
         if resp_304 is not None:
             return resp_304
@@ -697,7 +825,9 @@ def create_app(cfg: Config | None = None) -> Flask:
             # track still spans the whole requested window.
             span = db.execute(
                 f"SELECT COUNT(*), MIN(positions.received_at), MAX(positions.received_at) "
-                f"FROM positions WHERE {where}", params).fetchone()
+                f"FROM positions WHERE {where}",
+                params,
+            ).fetchone()
             count, first, last = span[0], span[1], span[2]
             if count > max_points and last > first:
                 bucket = (last - first) / max_points
@@ -706,23 +836,50 @@ def create_app(cfg: Config | None = None) -> Flask:
                     f"SELECT MAX(id) FROM positions WHERE {where} "
                     f"GROUP BY device_id, CAST((received_at - ?) / ? AS INTEGER)) "
                     f"ORDER BY positions.received_at DESC LIMIT ?",
-                    (*params, *params, first, bucket, limit)
+                    (*params, *params, first, bucket, limit),
                 ).fetchall()
             else:
                 rows = db.execute(
-                    select + f"WHERE {where} ORDER BY positions.received_at DESC LIMIT ?",
-                    (*params, limit)
+                    select + f"WHERE {where} ORDER BY positions.received_at DESC LIMIT ?", (*params, limit)
                 ).fetchall()
         else:
             rows = db.execute(
-                select + f"WHERE {where} ORDER BY positions.received_at DESC LIMIT ?",
-                (*params, limit)
+                select + f"WHERE {where} ORDER BY positions.received_at DESC LIMIT ?", (*params, limit)
             ).fetchall()
 
         is_geojson = request.path.endswith(".geojson") or request.args.get("format") == "geojson"
 
         if is_geojson:
-            features = [{
+            return _geojson(rows, headers)
+
+        return _json_response(
+            {
+                "items": [
+                    {
+                        "id": r["id"],
+                        "deviceId": r["device_id"],
+                        "deviceName": r["device_name"],
+                        "receivedAt": _iso_ts(r["received_at"]),
+                        "latitude": r["latitude"],
+                        "longitude": r["longitude"],
+                        "sentence": r["source"],
+                        "speedKn": r["speed_kn"],
+                        "courseDeg": r["course_true"],
+                        "satellites": r["satellites"],
+                        "hdop": r["hdop"],
+                        "fixQuality": r["fix_quality"],
+                    }
+                    for r in rows
+                ]
+            },
+            headers=headers,
+        )
+
+    # --- API: Current state -----------------------------------------------
+
+    def _geojson(rows, headers):
+        features = [
+            {
                 "type": "Feature",
                 "geometry": {
                     "type": "Point",
@@ -739,112 +896,34 @@ def create_app(cfg: Config | None = None) -> Flask:
                     "satellites": r["satellites"],
                     "hdop": r["hdop"],
                 },
-            } for r in rows]
-            return Response(
-                json.dumps({"type": "FeatureCollection", "features": features}, default=str),
-                mimetype="application/geo+json",
-                headers=headers,
-            )
+            }
+            for r in rows
+        ]
+        return Response(
+            json.dumps({"type": "FeatureCollection", "features": features}, default=str),
+            mimetype="application/geo+json",
+            headers=headers,
+        )
 
-        # Default JSON format (same shape as the existing /api/positions)
-        points = [{
-            "t": r["received_at"], "lat": r["latitude"], "lon": r["longitude"],
-            "speed": r["speed_kn"], "course": r["course_true"], "source": r["source"],
-            "device": r["device_name"],
-        } for r in rows]
-        return _json_response({"tz": settings()["display_tz"], "points": points}, headers=headers)
-
-    # --- API: Current state -----------------------------------------------
-
-    _KNOWN_CURRENT_PARAMS = frozenset()  # no query parameters are accepted
-
-    @app.get("/api/v1/current")
-    def api_v1_current():
-        """Return the latest position and live values per device.
-
-        This is a simple, flat JSON endpoint suitable for scripts and
-        external dashboards.  No time-range filtering — always returns the
-        most recent data.  Query parameters are silently ignored.
-        """
+    @app.get("/api/v1/current.geojson")
+    def current_geojson():
+        api.check_args("device")
+        device = request.args.get("device", type=int)
         db = get_db()
-        now = time.time()
+        current = signalk_module.instruments(db, settings(), time.time())
+        rows = [
+            row
+            for row in db.execute(
+                "SELECT f.*,d.name device_name FROM fixes f JOIN devices d ON f.device_id=d.id ORDER BY f.device_id"
+            )
+            if (device is None or row["device_id"] == device)
+            and "position" in current.get(row["device_id"], {})
+        ]
+        response = _geojson(rows, _cache_headers(_live_epoch(db)))
+        response.add_etag()
+        return response.make_conditional(request)
 
-        last_modified = _latest_epoch(db)
-        resp_304 = _not_modified(last_modified)
-        if resp_304 is not None:
-            return resp_304
-        headers = _cache_headers(last_modified)
-
-        devices_rows = db.execute(
-            "SELECT d.id, d.name, d.host, d.port, d.enabled, "
-            "s.state, s.last_seen, s.last_error, s.sentences_ok, s.sentences_bad, s.bytes_in "
-            "FROM devices d LEFT JOIN device_status s ON s.device_id = d.id "
-            "ORDER BY d.name"
-        ).fetchall()
-
-        live_raw = db.execute(
-            "SELECT device_id, sentence, field, value, received_at FROM latest"
-        ).fetchall()
-
-        live_by_device: dict[int, dict[str, dict[str, Any]]] = {}
-        for r in live_raw:
-            live_by_device.setdefault(r["device_id"], {}).setdefault(r["sentence"], {})[r["field"]] = {
-                "value": r["value"],
-                "receivedAt": _iso_ts(r["received_at"]),
-            }
-
-        result_devices = []
-        for r in devices_rows:
-            did = r["id"]
-            last_pos = db.execute(
-                "SELECT received_at, latitude, longitude, source, fix_quality, "
-                "speed_kn, course_true, satellites, hdop FROM positions "
-                "WHERE device_id = ? ORDER BY received_at DESC LIMIT 1",
-                (did,),
-            ).fetchone()
-
-            device_obj: dict[str, Any] = {
-                "id": did,
-                "name": r["name"],
-                "host": r["host"],
-                "port": r["port"],
-                "enabled": bool(r["enabled"]),
-                "state": r["state"] or "idle",
-                "lastSeen": _iso_ts(r["last_seen"]),
-                "lastError": r["last_error"],
-                "sentencesOk": r["sentences_ok"],
-                "sentencesBad": r["sentences_bad"],
-                "bytesIn": r["bytes_in"],
-            }
-
-            if last_pos:
-                device_obj["position"] = {
-                    "latitude": last_pos["latitude"],
-                    "longitude": last_pos["longitude"],
-                    "source": last_pos["source"],
-                    "fixQuality": last_pos["fix_quality"],
-                    "speedKn": last_pos["speed_kn"],
-                    "courseTrue": last_pos["course_true"],
-                    "satellites": last_pos["satellites"],
-                    "hdop": last_pos["hdop"],
-                    "receivedAt": _iso_ts(last_pos["received_at"]),
-                }
-
-            device_obj["values"] = live_by_device.get(did, {})
-            result_devices.append(device_obj)
-
-        # Collector heartbeat
-        heartbeat_raw = get_meta(db, "collector_heartbeat")
-        heartbeat = json.loads(heartbeat_raw) if heartbeat_raw else None
-
-        return _json_response({
-            "server": {
-                "version": __import__("nmealog").__version__,
-                "time": _iso_ts(now),
-                "collectorAlive": bool(heartbeat and now - heartbeat.get("ts", 0) < 60),
-            },
-            "devices": result_devices,
-        }, headers=headers)
+    api.register(app, get_db, settings, _filters, live_response, _live_epoch)
 
     # --- devices ----------------------------------------------------------
 
@@ -871,26 +950,48 @@ def create_app(cfg: Config | None = None) -> Flask:
         except ValueError:
             port = None
             errors["port"] = "Port must be between 1 and 65535."
-        return {"name": name, "host": host, "port": port, "notes": notes,
-                "enabled": 1 if form.get("enabled") == "on" else 0}, errors
+        return {
+            "name": name,
+            "host": host,
+            "port": port,
+            "notes": notes,
+            "enabled": 1 if form.get("enabled") == "on" else 0,
+        }, errors
 
     def _device_rows():
-        return get_db().execute(
-            "SELECT d.*, s.state, s.last_seen, s.last_error, s.sentences_ok, s.sentences_bad "
-            "FROM devices d LEFT JOIN device_status s ON s.device_id = d.id ORDER BY d.name").fetchall()
+        return (
+            get_db()
+            .execute(
+                "SELECT d.*, s.state, s.last_seen, s.last_error, s.sentences_ok, s.sentences_bad "
+                "FROM devices d LEFT JOIN device_status s ON s.device_id = d.id ORDER BY d.name"
+            )
+            .fetchall()
+        )
 
     @app.get("/devices")
     def devices():
-        return render_template("devices.html", title="Devices", devices=_device_rows(), device=None,
-                               errors={}, values={"enabled": "on", "port": ""})
+        return render_template(
+            "devices.html",
+            title="Devices",
+            devices=_device_rows(),
+            device=None,
+            errors={},
+            values={"enabled": "on", "port": ""},
+        )
 
     @app.post("/devices")
     def devices_create():
         values, errors = _validate_device(request.form)
         if errors:
             flash("Fix the highlighted fields.", "error")
-            return render_template("devices.html", title="Devices", devices=_device_rows(), device=None,
-                                   errors=errors, values=request.form), 400
+            return render_template(
+                "devices.html",
+                title="Devices",
+                devices=_device_rows(),
+                device=None,
+                errors=errors,
+                values=request.form,
+            ), 400
         db = get_db()
         now = time.time()
         try:
@@ -898,16 +999,33 @@ def create_app(cfg: Config | None = None) -> Flask:
             cur = db.execute(
                 "INSERT INTO devices(name, host, port, enabled, notes, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (values["name"], values["host"], values["port"], values["enabled"], values["notes"], now, now))
-            db.execute("INSERT INTO device_status(device_id, state, updated_at) VALUES (?, 'connecting', ?)",
-                       (cur.lastrowid, now))
+                (
+                    values["name"],
+                    values["host"],
+                    values["port"],
+                    values["enabled"],
+                    values["notes"],
+                    now,
+                    now,
+                ),
+            )
+            db.execute(
+                "INSERT INTO device_status(device_id, state, updated_at) VALUES (?, 'connecting', ?)",
+                (cur.lastrowid, now),
+            )
             log_action(db, "web", "device add", f"{values['name']} {values['host']}:{values['port']}")
             db.execute("COMMIT")
         except sqlite3.IntegrityError:
             db.execute("ROLLBACK")
             flash("A device with that name already exists.", "error")
-            return render_template("devices.html", title="Devices", devices=_device_rows(), device=None,
-                                   errors={"name": "Already in use."}, values=request.form), 400
+            return render_template(
+                "devices.html",
+                title="Devices",
+                devices=_device_rows(),
+                device=None,
+                errors={"name": "Already in use."},
+                values=request.form,
+            ), 400
         flash(f"Added {values['name']}.", "ok")
         return redirect(url_for("devices"))
 
@@ -918,12 +1036,24 @@ def create_app(cfg: Config | None = None) -> Flask:
         if device is None:
             abort(404)
         counts = {
-            "sentences": db.execute("SELECT COUNT(*) FROM sentences WHERE device_id = ?", (device_id,)).fetchone()[0],
-            "positions": db.execute("SELECT COUNT(*) FROM positions WHERE device_id = ?", (device_id,)).fetchone()[0],
+            "sentences": db.execute(
+                "SELECT COUNT(*) FROM sentences WHERE device_id = ?", (device_id,)
+            ).fetchone()[0],
+            "positions": db.execute(
+                "SELECT COUNT(*) FROM positions WHERE device_id = ?", (device_id,)
+            ).fetchone()[0],
         }
         status_row = db.execute("SELECT * FROM device_status WHERE device_id = ?", (device_id,)).fetchone()
-        return render_template("device_edit.html", title=device["name"], device=device,
-                               counts=counts, status=status_row, errors={}, values=dict(device), s=settings())
+        return render_template(
+            "device_edit.html",
+            title=device["name"],
+            device=device,
+            counts=counts,
+            status=status_row,
+            errors={},
+            values=dict(device),
+            s=settings(),
+        )
 
     @app.post("/devices/<int:device_id>")
     def device_update(device_id: int):
@@ -933,16 +1063,37 @@ def create_app(cfg: Config | None = None) -> Flask:
         values, errors = _validate_device(request.form)
         if errors:
             flash("Fix the highlighted fields.", "error")
-            return render_template("device_edit.html", title="Device", device={"id": device_id},
-                                   counts={}, status=None, errors=errors, values=request.form, s=settings()), 400
+            return render_template(
+                "device_edit.html",
+                title="Device",
+                device={"id": device_id},
+                counts={},
+                status=None,
+                errors=errors,
+                values=request.form,
+                s=settings(),
+            ), 400
         try:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("UPDATE devices SET name = ?, host = ?, port = ?, enabled = ?, notes = ?, updated_at = ? "
-                       "WHERE id = ?",
-                       (values["name"], values["host"], values["port"], values["enabled"], values["notes"],
-                        time.time(), device_id))
-            log_action(db, "web", "device update", f"{values['name']} {values['host']}:{values['port']} "
-                                                  f"enabled={values['enabled']}")
+            db.execute(
+                "UPDATE devices SET name = ?, host = ?, port = ?, enabled = ?, notes = ?, updated_at = ? "
+                "WHERE id = ?",
+                (
+                    values["name"],
+                    values["host"],
+                    values["port"],
+                    values["enabled"],
+                    values["notes"],
+                    time.time(),
+                    device_id,
+                ),
+            )
+            log_action(
+                db,
+                "web",
+                "device update",
+                f"{values['name']} {values['host']}:{values['port']} enabled={values['enabled']}",
+            )
             db.execute("COMMIT")
         except sqlite3.IntegrityError:
             db.execute("ROLLBACK")
@@ -982,8 +1133,9 @@ def create_app(cfg: Config | None = None) -> Flask:
         if row is None:
             abort(404)
         lines, error = _sample_lines(row["host"], row["port"], settings()["connect_timeout_s"])
-        return render_template("device_test.html", title=f"Test {row['name']}", device=row,
-                               lines=lines, error=error)
+        return render_template(
+            "device_test.html", title=f"Test {row['name']}", device=row, lines=lines, error=error
+        )
 
     def _sample_lines(host: str, port: int, timeout: float, seconds: float = 4.0):
         lines: list[str] = []
@@ -1015,8 +1167,14 @@ def create_app(cfg: Config | None = None) -> Flask:
 
     @app.get("/settings")
     def settings_page():
-        return render_template("settings.html", title="Settings", groups=_groups(settings()),
-                               errors={}, s=settings(), devices=_devices())
+        return render_template(
+            "settings.html",
+            title="Settings",
+            groups=_groups(settings()),
+            errors={},
+            s=settings(),
+            devices=_devices(),
+        )
 
     def _groups(values: dict[str, Any]):
         groups: dict[str, list] = {}
@@ -1037,9 +1195,18 @@ def create_app(cfg: Config | None = None) -> Flask:
             changed = app_settings.save(get_db(), raw, actor="web")
         except ValidationError as exc:
             flash("Some settings were not saved.", "error")
-            current = {**settings(), **{k: request.form.get(k) for k in exc.errors}}
-            return render_template("settings.html", title="Settings", groups=_groups(current),
-                                   errors=exc.errors, s=settings(), devices=_devices()), 400
+            current = {**settings(), **raw}
+            for setting in app_settings.SETTINGS:
+                if setting.kind == "bool":
+                    current[setting.key] = raw[setting.key] == "on"
+            return render_template(
+                "settings.html",
+                title="Settings",
+                groups=_groups(current),
+                errors=exc.errors,
+                s=settings(),
+                devices=_devices(),
+            ), 400
         flash("Settings saved." if changed else "No changes.", "ok")
         return redirect(url_for("settings_page"))
 
@@ -1061,15 +1228,30 @@ def create_app(cfg: Config | None = None) -> Flask:
                 perf["pid"] = heartbeat.get("pid")
                 perf["workers"] = heartbeat.get("workers", [])
                 perf["fresh"] = time.time() - heartbeat["ts"] < 90
-        return render_template("maintenance.html", title="Maintenance", stats=stats, growth=growth,
-                               backups=maintenance.list_backups(cfg.backup_dir), log_rows=log_rows,
-                               devices=_devices(), s=settings(), perf=perf)
+        return render_template(
+            "maintenance.html",
+            title="Maintenance",
+            stats=stats,
+            growth=growth,
+            backups=maintenance.list_backups(cfg.backup_dir),
+            log_rows=log_rows,
+            devices=_devices(),
+            s=settings(),
+            perf=perf,
+        )
 
     def _run(label: str, action):
         db = get_db()
         try:
             result = action(db)
-        except sqlite3.OperationalError as exc:
+        except (sqlite3.Error, OSError) as exc:
+            try:
+                db.execute(
+                    "INSERT INTO events(received_at,category,severity,detail) VALUES(?,?,'error',?)",
+                    (time.time(), label.lower(), str(exc)),
+                )
+            except sqlite3.Error:
+                log.exception("Could not save manual action failure")
             flash(f"{label} failed: {exc}. The database may be busy; try again.", "error")
             return redirect(url_for("maintenance_page"))
         log_action(db, "web", label.lower(), "" if result is None else str(result))
@@ -1108,7 +1290,10 @@ def create_app(cfg: Config | None = None) -> Flask:
 
     maintenance_actions = {
         "checkpoint": ("Checkpoint", _do_checkpoint),
-        "reclaim": ("Reclaim space", lambda db: (maintenance.reclaim_space(db), "free pages returned to disk")[1]),
+        "reclaim": (
+            "Reclaim space",
+            lambda db: (maintenance.reclaim_space(db), "free pages returned to disk")[1],
+        ),
         "vacuum": ("Vacuum", _do_vacuum),
         "optimize": ("Optimize", _do_optimize),
         "integrity": ("Integrity check", _do_integrity),
@@ -1134,15 +1319,22 @@ def create_app(cfg: Config | None = None) -> Flask:
             flash("Type DELETE in the confirmation box to continue.", "error")
             return redirect(url_for("maintenance_page"))
         try:
-            before = datetime.strptime(request.form.get("before", ""), "%Y-%m-%d") \
-                .replace(tzinfo=_tz()).timestamp()
+            before = (
+                datetime.strptime(request.form.get("before", ""), "%Y-%m-%d")
+                .replace(tzinfo=_tz())
+                .timestamp()
+            )
         except ValueError:
             flash("Enter a valid cut-off date.", "error")
             return redirect(url_for("maintenance_page"))
         device = request.form.get("device") or None
         n = maintenance.delete_data(db, table, before, int(device) if device else None)
-        log_action(db, "web", "delete data", f"{table} before {request.form['before']} "
-                                             f"device={device or 'all'}: {n} rows")
+        log_action(
+            db,
+            "web",
+            "delete data",
+            f"{table} before {request.form['before']} device={device or 'all'}: {n} rows",
+        )
         flash(f"Deleted {n} {table} rows.", "ok")
         return redirect(url_for("maintenance_page"))
 
@@ -1152,9 +1344,14 @@ def create_app(cfg: Config | None = None) -> Flask:
             path = maintenance.backup_path(cfg.backup_dir, name)
         except FileNotFoundError:
             abort(404)
-        return Response(path.open("rb"), mimetype="application/octet-stream",
-                        headers={"Content-Disposition": f'attachment; filename="{name}"',
-                                 "Content-Length": str(path.stat().st_size)})
+        return Response(
+            path.open("rb"),
+            mimetype="application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{name}"',
+                "Content-Length": str(path.stat().st_size),
+            },
+        )
 
     @app.post("/maintenance/backups/<name>/delete")
     def backup_delete(name: str):
@@ -1181,8 +1378,12 @@ def create_app(cfg: Config | None = None) -> Flask:
             flash("Choose a backup file to upload.", "error")
             return redirect(url_for("maintenance_page"))
         tmp = cfg.backup_dir / f"upload-{secrets.token_hex(8)}.tmp"
-        upload.save(tmp)
         try:
+            upload.save(tmp)
+        except OSError as exc:
+            flash(f"Restore refused: {exc}", "error")
+            return redirect(url_for("maintenance_page"))
+        else:
             return _restore_from(tmp)
         finally:
             tmp.unlink(missing_ok=True)
@@ -1193,18 +1394,44 @@ def create_app(cfg: Config | None = None) -> Flask:
             return redirect(url_for("maintenance_page"))
         db = get_db()
         try:
-            maintenance.validate_database(path)
-        except ValueError as exc:
+            # Backups and uploads are self-contained files on the same volume.
+            # Pin the selected inode even if retention unlinks its original name.
+            with tempfile.TemporaryDirectory(dir=cfg.backup_dir) as work:
+                source = Path(work) / "source"
+                os.link(path, source)
+                if maintenance.validate_database(source, legacy=True) == 1:
+                    copy = Path(work) / "upgrade"
+                    shutil.copyfile(source, copy)
+                    source = copy
+                    tempdb = connect(source)
+                    try:
+                        init_db(tempdb, private=True)
+                    finally:
+                        tempdb.close()
+                    maintenance.validate_database(source)
+                safety = maintenance.create_backup(db, cfg.backup_dir, settings()["backup_keep"])
+                maintenance.restore_database(db, source)
+                db.execute("UPDATE fixes SET valid=0")
+                db.execute("DELETE FROM latest")
+                db.execute("UPDATE device_status SET state='connecting' WHERE state='connected'")
+                set_meta(db, "selection", "{}")
+                set_meta(db, "restore_epoch", str(time.time()))
+        except (ValueError, OSError, sqlite3.Error) as exc:
             flash(f"Restore refused: {exc}", "error")
             return redirect(url_for("maintenance_page"))
-        safety = maintenance.create_backup(db, cfg.backup_dir, settings()["backup_keep"])
-        maintenance.restore_database(db, path)
-        log_action(db, "web", "restore", f"from {request.form.get('source', 'upload')}; "
-                                         f"previous state saved as {safety.name}")
+        log_action(
+            db,
+            "web",
+            "restore",
+            f"from {request.form.get('source', 'upload')}; previous state saved as {safety.name}",
+        )
         flash(f"Database restored. The previous state was saved as {safety.name}.", "ok")
         return redirect(url_for("maintenance_page"))
 
     # --- API: Metrics -----------------------------------------------------
+
+    metrics_lock = threading.Lock()
+    metrics_snapshot = None
 
     @app.get("/api/v1/metrics")
     def api_v1_metrics():
@@ -1213,9 +1440,14 @@ def create_app(cfg: Config | None = None) -> Flask:
         now = time.time()
         raw = get_meta(db, "collector_heartbeat")
         heartbeat = json.loads(raw) if raw else None
-        stats = maintenance.db_stats(db, cfg.db_path, cfg.data_dir)
+        nonlocal metrics_snapshot
         s = settings()
-        growth = maintenance.growth_estimate(db, cfg.db_path, s, now)
+        with metrics_lock:
+            if metrics_snapshot is None or time.monotonic() >= metrics_snapshot[0]:
+                stats = maintenance.db_stats(db, cfg.db_path, cfg.data_dir)
+                growth = maintenance.growth_estimate(db, cfg.db_path, s, now)
+                metrics_snapshot = (time.monotonic() + 30, stats, growth)
+            _, stats, growth = metrics_snapshot
 
         result: dict[str, Any] = {
             "server": {
@@ -1228,6 +1460,7 @@ def create_app(cfg: Config | None = None) -> Flask:
             "database": {
                 "fileBytes": stats["file_bytes"],
                 "walBytes": stats["wal_bytes"],
+                "backupBytes": stats["backup_bytes"],
                 "pageCount": stats["page_count"],
                 "freeBytes": stats["free_bytes"],
                 "diskFreeBytes": stats["disk_free"],
@@ -1236,7 +1469,8 @@ def create_app(cfg: Config | None = None) -> Flask:
             "settings": {
                 "loggingEnabled": s["logging_enabled"],
                 "storeSentences": s["store_sentences"],
-                "sentenceRetentionDays": s["sentence_retention_days"],
+                "sentenceRetentionHours": s["sentence_retention_hours"],
+                "sentenceRetentionDays": s["sentence_retention_hours"] / 24,
                 "positionRetentionDays": s["position_retention_days"],
                 "maxDbSizeMb": s["max_db_size_mb"],
                 "apiEnabled": s["api_enabled"],
@@ -1276,6 +1510,10 @@ def create_app(cfg: Config | None = None) -> Flask:
 
     @app.route("/password", methods=["GET", "POST"])
     def change_password():
+        if cfg.password_hash:
+            return render_template("password.html", title="Change password", managed=True), (
+                403 if request.method == "POST" else 200
+            )
         db = get_db()
         if request.method == "GET":
             return render_template("password.html", title="Change password", errors={}, values={})
@@ -1287,7 +1525,7 @@ def create_app(cfg: Config | None = None) -> Flask:
         errors: dict[str, str] = {}
 
         # Verify current password
-        pw_hash = cfg.password_hash or get_meta(db, "auth_password_hash")
+        pw_hash = get_meta(db, "auth_password_hash")
         if not pw_hash or not check_password_hash(pw_hash, current_pw):
             errors["current_password"] = "Current password is incorrect."
         if len(new_pw) < 8:
@@ -1295,8 +1533,7 @@ def create_app(cfg: Config | None = None) -> Flask:
         if new_pw != confirm:
             errors["confirm"] = "Passwords do not match."
         if errors:
-            return render_template("password.html", title="Change password",
-                                   errors=errors, values={}), 400
+            return render_template("password.html", title="Change password", errors=errors, values={}), 400
 
         new_hash = generate_password_hash(new_pw)
         set_meta(db, "auth_password_hash", new_hash)
@@ -1325,8 +1562,9 @@ def create_app(cfg: Config | None = None) -> Flask:
         if password != confirm:
             errors["confirm"] = "Passwords do not match."
         if errors:
-            return render_template("setup.html", title="Setup", errors=errors,
-                                   values={"username": username}), 400
+            return render_template(
+                "setup.html", title="Setup", errors=errors, values={"username": username}
+            ), 400
 
         pw_hash = generate_password_hash(password)
         set_meta(db, "auth_user", username)
@@ -1336,10 +1574,14 @@ def create_app(cfg: Config | None = None) -> Flask:
 
     @app.errorhandler(400)
     def _bad_request(err):
+        if request.path.startswith("/api/v1/"):
+            return _json_response({"error": err.description}, 400)
         return render_template("error.html", title="Error", message=err.description), 400
 
     @app.errorhandler(404)
     def _not_found(err):
+        if request.path.startswith("/api/v1/"):
+            return _json_response({"error": err.description}, 404)
         return render_template("error.html", title="Not found", message="Not found."), 404
 
     return app

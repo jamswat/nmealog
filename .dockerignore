@@ -5,3 +5,5 @@
 tests
 *.md
 .env
+
+maps/

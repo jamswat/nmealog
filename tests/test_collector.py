@@ -373,3 +373,133 @@ def test_single_constellation_fix_is_used_when_no_fresh_gn_fix(tmp_path):
     worker._last_position_at = 0.0
     worker._handle_line(sentence("GPGGA,135123.00,5436.6107,N,00554.7198,W,2,12,0.8,31.5,M,53.7,M,,").encode())
     assert [row[4] for row in worker.pending_positions] == ["GNS", "GGA"]
+
+
+def test_long_line_discarded(cfg):
+    from nmealog.collector import Writer
+
+    did = _add_device(cfg, 4001)
+    shared = Shared(settings.defaults())
+    shared.writer = Writer(cfg.db_path, shared)
+    worker = DeviceWorker(DeviceSpec(did, "gps", "localhost", 4001), cfg.db_path, shared)
+    normal = sentence("GPHDT,123.4,T").encode()
+    long_line = sentence("PTEST," + "x" * 520).encode()
+    reader, sender = socket.socketpair()
+    with reader, sender:
+        sender.sendall(long_line + normal)
+        sender.shutdown(socket.SHUT_WR)
+        worker._read(reader)
+    worker._flush()
+    shared.writer.start()
+    shared.writer.stop()
+    shared.writer.join(5)
+    db = connect(cfg.db_path)
+    assert db.execute("SELECT sentences_bad FROM device_status").fetchone()[0] == 1
+    assert [row[0] for row in db.execute("SELECT raw FROM sentences")] == [normal.decode().strip()]
+    db.close()
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_writer_overload_and_recovery(cfg, monkeypatch, fail_first):
+    import sqlite3
+
+    from nmealog import collector
+    from nmealog.web import create_app
+
+    did = _add_device(cfg, 4001)
+    manager = Collector(cfg)
+    manager.shared = Shared(settings.defaults())
+    writer = collector.Writer(cfg.db_path, manager.shared)
+    manager.shared.writer = writer
+    monkeypatch.setattr(collector, "MAX_PENDING", 2)
+    started, release = threading.Event(), threading.Event()
+    real_transaction = collector.transaction
+
+    def delayed(conn):
+        if not started.is_set():
+            started.set()
+            assert release.wait(5)
+            if fail_first:
+                raise sqlite3.OperationalError("busy")
+        return real_transaction(conn)
+
+    def submit(index):
+        row = (did, index, "GP", "HDT", 1, str(index), "{}")
+        writer.submit(collector.FlushJob(did, [row], [], []))
+
+    monkeypatch.setattr(collector, "transaction", delayed)
+    writer.start()
+    try:
+        submit(1)
+        assert started.wait(5)
+        for index in range(2, 6):
+            submit(index)
+        assert writer.metrics()["pending_rows"] == 3  # two waiting plus one in flight
+        release.set()
+        assert _wait(lambda: writer.metrics()["pending_rows"] == 0)
+        assert manager.shared.storage_error is None
+        db = connect(cfg.db_path)
+        assert [r[0] for r in db.execute("SELECT raw FROM sentences ORDER BY id")] == (
+            ["4", "5"] if fail_first else ["1", "4", "5"])
+        manager._heartbeat(db, time.time())
+        db.close()
+        client = create_app(Config(cfg.data_dir, allow_no_auth=True)).test_client()
+        assert b"Rows waiting to be written</td><td>0" in client.get("/maintenance").data
+    finally:
+        release.set()
+        writer.stop()
+        writer.join(5)
+
+
+@pytest.mark.parametrize("operation", ["apply_retention", "create_backup"])
+def test_manager_recovers_after_storage_error(cfg, monkeypatch, operation, caplog):
+    import sqlite3
+
+    from nmealog import collector
+
+    manager = Collector(cfg)
+    attempts = []
+    original = manager._maintenance
+
+    def fail(*args):
+        raise (OSError if operation == "create_backup" else sqlite3.OperationalError)("storage failure")
+
+    def tick(*args):
+        attempts.append(1)
+        if len(attempts) == 2:
+            manager.stop_event.set()
+            return
+        original(*args)
+
+    monkeypatch.setattr(collector, "TICK_S", 0.01)
+    monkeypatch.setattr(collector.maintenance, operation, fail)
+    monkeypatch.setattr(manager, "_maintenance", tick)
+    manager.run()
+    assert len(attempts) == 2 and "storage failure" in caplog.text
+
+
+def test_writer_retries_retained_batch(cfg, monkeypatch):
+    import sqlite3
+
+    from nmealog import collector
+
+    did = _add_device(cfg, 4001)
+    writer = collector.Writer(cfg.db_path, Shared(settings.defaults()))
+    real_transaction = collector.transaction
+
+    def fail_once(conn):
+        monkeypatch.setattr(collector, "transaction", real_transaction)
+        raise sqlite3.OperationalError("busy")
+
+    monkeypatch.setattr(collector, "transaction", fail_once)
+    row = (did, 1, "GP", "HDT", 1, "retry", "{}")
+    writer.submit(collector.FlushJob(did, [row], [], []))
+    writer.start()
+    writer.stop()
+    writer.join(5)
+    assert not writer.is_alive()
+    assert writer.metrics()["pending_rows"] == 0
+    assert writer.shared.storage_error is None
+    db = connect(cfg.db_path)
+    assert db.execute("SELECT raw FROM sentences").fetchone()[0] == "retry"
+    db.close()
