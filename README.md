@@ -1,6 +1,7 @@
 # nmealog
 
-nmealog records NMEA 0183 data from instruments on your boat. Connect a GPS, gyro compass or other instrument over TCP and see their readings together in a browser. The log stays on your computer in SQLite.
+nmealog records NMEA 0183 data from instruments on your boat. Connect a GPS, gyro compass or other instrument over TCP and see their readings together in a browser, or over a [JSON, GeoJSON or Signal K API](docs/api.md). The log stays on your computer in SQLite.
+
 
 ![Aurora’s dashboard showing position, speed, course, heading, depth and wind from five simulated instruments](docs/images/dashboard.png)
 
